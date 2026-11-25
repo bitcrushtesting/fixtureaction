@@ -1,0 +1,28 @@
+{
+  "name": "bench",
+  "buses": [
+    {"id": "I2C1", "scl": "PB6", "sda": "PB7", "hz": 400000},
+    {"id": "SPI1", "sck": "PB3", "mosi": "PB5", "hz": 4000000}
+  ],
+  "devices": [
+    {"id": "dac1", "type": "mcp4725", "bus": "I2C1", "address": 96, "vref": 3.3},
+    {"id": "dac2", "type": "mcp4725", "bus": "I2C1", "address": 97, "vref": 3.3},
+    {"id": "dac3", "type": "mcp4822", "bus": "SPI1", "cs": "PB4", "gain": 2}
+  ],
+  "channels": [
+    {"id": "DOUT1", "type": "digital", "pin": "PC0"},
+    {"id": "DOUT2", "type": "digital", "pin": "PC1"},
+    {"id": "DOUT3", "type": "digital", "pin": "PC2"},
+    {"id": "DOUT4", "type": "digital", "pin": "PC3"},
+    {"id": "RLY1", "type": "relay", "pin": "PC4", "active": "high"},
+    {"id": "RLY2", "type": "relay", "pin": "PC5", "active": "high"},
+    {"id": "RLY3", "type": "relay", "pin": "PC6", "active": "high"},
+    {"id": "RLY4", "type": "relay", "pin": "PC7", "active": "low"},
+    {"id": "AOUT1", "type": "analog", "pin": "PA4"},
+    {"id": "AOUT2", "type": "analog", "device": "dac1", "description": "MCP4725 direct"},
+    {"id": "AOUT3", "type": "analog", "device": "dac3", "output": 0, "min": 0, "max": 10.24, "description": "MCP4822 A through a x2.5 amplifier"},
+    {"id": "TC1", "type": "thermocouple", "device": "dac2", "couple": "K", "gain": 0.02, "offset_mv": -6, "cold_junction_c": 25, "safe_c": 25, "description": "MCP4725 through a 50:1 divider, biased by -6 mV"},
+    {"id": "FREQ1", "type": "freq", "pin": "PA0"},
+    {"id": "ENC1", "type": "freq", "pin": "PA6", "pin_b": "PA7"}
+  ]
+}

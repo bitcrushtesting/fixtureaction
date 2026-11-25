@@ -1,0 +1,34 @@
+[project]
+name = "fixtureaction"
+version = "0.1.0"
+description = "Stimulates the interfaces of a device under test; usable by AI agents over MCP"
+readme = "README.md"
+authors = [{ name = "Bernhard Trinnes" }]
+requires-python = ">=3.12"
+dependencies = [
+    "pyserial>=3.5",
+    "mcp>=2.3,<3",
+]
+
+[project.scripts]
+fixtureaction = "fixtureaction.cli:main"
+fixtureaction-mcp = "fixtureaction.mcp_server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ruff>=0.14",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+extend-select = ["I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

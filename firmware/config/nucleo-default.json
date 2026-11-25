@@ -1,0 +1,29 @@
+{
+  "name": "nucleo-default",
+  "channels": [
+    {"id": "DOUT1", "type": "digital", "pin": "PC0"},
+    {"id": "DOUT2", "type": "digital", "pin": "PC1"},
+    {"id": "DOUT3", "type": "digital", "pin": "PC2"},
+    {"id": "DOUT4", "type": "digital", "pin": "PC3"},
+    {"id": "DOUT5", "type": "digital", "pin": "PC4"},
+    {"id": "DOUT6", "type": "digital", "pin": "PC5"},
+    {"id": "DOUT7", "type": "digital", "pin": "PC6"},
+    {"id": "DOUT8", "type": "digital", "pin": "PC7"},
+    {"id": "RLY1", "type": "relay", "pin": "PB0"},
+    {"id": "RLY2", "type": "relay", "pin": "PB1"},
+    {"id": "RLY3", "type": "relay", "pin": "PB2"},
+    {"id": "RLY4", "type": "relay", "pin": "PB10"},
+    {"id": "RLY5", "type": "relay", "pin": "PB11"},
+    {"id": "RLY6", "type": "relay", "pin": "PB12"},
+    {"id": "RLY7", "type": "relay", "pin": "PB13"},
+    {"id": "RLY8", "type": "relay", "pin": "PB14"},
+    {"id": "AOUT1", "type": "analog", "pin": "PA4"},
+    {"id": "AOUT2", "type": "analog", "pin": "PA5"},
+    {"id": "AOUT3", "type": "analog", "pin": "PA8"},
+    {"id": "AOUT4", "type": "analog", "pin": "PA9"},
+    {"id": "FREQ1", "type": "freq", "pin": "PA0"},
+    {"id": "FREQ2", "type": "freq", "pin": "PA6", "pin_b": "PA7"},
+    {"id": "FREQ3", "type": "freq", "pin": "PB8"},
+    {"id": "FREQ4", "type": "freq", "pin": "PB9"}
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "fan-controller",
+  "lock": true,
+  "channels": {
+    "DOUT1": { "alias": "enable", "description": "DUT enable input, active high, 10k pull-down" },
+    "DOUT2": { "alias": "reset", "description": "DUT reset input, active low; release with z" },
+    "AOUT1": { "alias": "setpoint", "description": "Speed setpoint input", "max": 2.5 },
+    "AOUT2": { "alias": "ntc", "description": "Simulated NTC divider voltage", "min": 0.2, "max": 3.0 },
+    "FREQ1": { "alias": "tacho", "description": "Fan tacho input, 2 pulses per revolution", "min": 1, "max": 500 },
+    "FREQ2": { "alias": "encoder", "description": "Knob encoder A/B", "max": 200 },
+    "RLY1": { "alias": "supply", "description": "DUT 12 V supply" },
+    "RLY2": { "alias": "motor_fwd", "description": "Motor forward" },
+    "RLY3": { "alias": "motor_rev", "description": "Motor reverse" },
+    "RLY8": { "enabled": false }
+  },
+  "interlocks": [["RLY2", "RLY3"]]
+}

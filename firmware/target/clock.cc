@@ -10,6 +10,20 @@ extern "C" void SysTick_Handler() { millis = millis + 1; }
 
 uint32_t Millis() { return millis; }
 
+uint32_t Micros() {
+  // Also right in an interrupt that keeps SysTick_Handler waiting.
+  const uint32_t masked = __get_PRIMASK();
+  __disable_irq();
+  uint32_t ms = millis;
+  uint32_t left = SysTick->VAL;
+  if (SCB->ICSR & SCB_ICSR_PENDSTSET_Msk) {
+    ++ms;
+    left = SysTick->VAL;
+  }
+  __set_PRIMASK(masked);
+  return ms * 1000 + (63'999 - left) / 64;
+}
+
 void ClockInit() {
   // Two wait states for 64 MHz in voltage range 1, the reset default.
   FLASH->ACR = (FLASH->ACR & ~FLASH_ACR_LATENCY) | FLASH_ACR_LATENCY_1 | FLASH_ACR_PRFTEN |

@@ -1,0 +1,35 @@
+{
+  "name": "safekiln",
+  "buses": [
+    {"id": "I2C1", "scl": "PB6", "sda": "PB7"}
+  ],
+  "devices": [
+    {"id": "dac1", "type": "mcp4725", "bus": "I2C1", "address": 96, "vref": 3.0},
+    {"id": "dac2", "type": "mcp4725", "bus": "I2C1", "address": 97, "vref": 3.0}
+  ],
+  "channels": [
+    {"id": "heat_en", "type": "input", "pin": "PC0", "description": "TP19, 1k in series"},
+    {"id": "ssr", "type": "input", "pin": "PC1", "description": "TP17, 1k in series"},
+    {"id": "alarm", "type": "input", "pin": "PC2", "description": "TP23, 1k in series"},
+    {"id": "coil_permit", "type": "input", "pin": "PC3", "description": "TP34, 1k in series"},
+    {"id": "coil_feedback", "type": "input", "pin": "PC5", "description": "TP37 (12 V through 33k/10k on the DUT), 10k in series"},
+    {"id": "tc1_fault", "type": "input", "pin": "PC8", "description": "TP13, low is a fault"},
+    {"id": "tc2_fault", "type": "input", "pin": "PC9", "description": "TP30, low is a fault"},
+    {"id": "rail_3v3", "type": "adc", "pin": "PA0", "gain": 2, "description": "TP2 through 10k/10k"},
+    {"id": "rail_12v", "type": "adc", "pin": "PA1", "gain": 4.9, "description": "TP1 through 39k/10k, 100 nF at the pin"},
+    {"id": "heat_en_dc", "type": "adc", "pin": "PB0", "description": "TP21, 1k in series"},
+    {"id": "ct", "type": "analog", "pin": "PA4", "description": "TP31 CURR_SENSE, no CT at J10"},
+    {"id": "tc1", "type": "thermocouple", "device": "dac1", "couple": "K", "gain": 0.01965, "offset_mv": -2.0, "description": "TP27/TP28, isolated module, see docs/safekiln.md"},
+    {"id": "tc2", "type": "thermocouple", "device": "dac2", "couple": "K", "gain": 0.01965, "offset_mv": -2.0, "description": "TP29/TP38, isolated module, see docs/safekiln.md"},
+    {"id": "supply", "type": "relay", "pin": "PB10", "description": "12 V to J1"},
+    {"id": "lid", "type": "relay", "pin": "PB11", "description": "J9: closed is lid shut"},
+    {"id": "tc1_wire", "type": "relay", "pin": "PB12", "description": "in series with tc1: open is a broken couple"},
+    {"id": "tc2_wire", "type": "relay", "pin": "PB13", "description": "in series with tc2: open is a broken couple"},
+    {"id": "sup_clear", "type": "digital", "pin": "PC10", "drive": "open_drain", "description": "TP39, low presses CLEAR"},
+    {"id": "enc_btn", "type": "digital", "pin": "PC11", "drive": "open_drain", "description": "TP26, low presses the knob"},
+    {"id": "esp_en", "type": "digital", "pin": "PC12", "drive": "open_drain", "description": "TP32, low holds the ESP32 in reset"},
+    {"id": "esp_io0", "type": "digital", "pin": "PD0", "drive": "open_drain", "description": "TP33, low at reset enters the bootloader"},
+    {"id": "sup_reset", "type": "digital", "pin": "PD1", "drive": "open_drain", "description": "TP36, low holds the supervisor in reset"},
+    {"id": "enc", "type": "freq", "pin": "PA6", "pin_b": "PA7", "description": "TP24/TP25 through 1k each, knob not turned"}
+  ]
+}

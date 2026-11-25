@@ -33,6 +33,10 @@ std::string Num(double v) {
   return s;
 }
 
+bool Matches(EdgeKind kind, bool high) {
+  return kind == EdgeKind::kAny || (kind == EdgeKind::kRising) == high;
+}
+
 uint8_t ChannelOf(const Action& action) {
   return std::visit([](const auto& a) { return a.ch; }, action);
 }
@@ -46,6 +50,9 @@ Kind KindOf(const Action& action) {
   if (std::holds_alternative<SetThermocouple>(action) ||
       std::holds_alternative<RampThermocouple>(action))
     return Kind::kThermocouple;
+  if (std::holds_alternative<StartCapture>(action)) return Kind::kAdc;
+  if (std::holds_alternative<StartEdges>(action) || std::holds_alternative<StopEdges>(action))
+    return Kind::kInput;
   return Kind::kFreq;
 }
 
@@ -56,6 +63,8 @@ const char* KindName(Kind kind) {
     case Kind::kAnalog: return "an analog";
     case Kind::kFreq: return "a frequency";
     case Kind::kThermocouple: return "a thermocouple";
+    case Kind::kAdc: return "an adc";
+    case Kind::kInput: return "an input";
   }
   return "";
 }
@@ -72,8 +81,21 @@ Result<void> Engine::Configure(Config config) {
                 "profile '" + profile_.name + "' is locked until the board is reset");
   }
   if (count() > 0) MakeSafe("config");
+  AbortMeasurement("configuration");
+  for (int i = 0; i < count(); ++i)
+    if (def(i).kind == Kind::kInput) hal_.EdgeEnable(def(i).pin, false);
   config_ = std::move(config);
   hal_.Configure(config_);
+  edges_ = {};
+  captures_ = {};
+  measurement_ = {};
+  latest_us_.reset();
+  line_channel_.fill(-1);
+  adc_count_ = 0;
+  for (int i = 0; i < count(); ++i) {
+    if (def(i).kind == Kind::kInput) line_channel_[def(i).pin % 16] = static_cast<int8_t>(i);
+    if (def(i).kind == Kind::kAdc) ++adc_count_;
+  }
   states_ = {};
   // The relays that were just opened may still be closed.
   for (ChannelState& s : states_) {
@@ -170,6 +192,17 @@ Result<void> Engine::Check(const Action& action) const {
     if (auto ok = CheckReach(ch, a->to_c, states_[ch].cold_junction_c); !ok) return ok;
     if (a->duration_ms < 1 || a->duration_ms > kMaxDurationMs)
       return Fail(ErrorKind::kInvalidParams, "duration_ms must be 1 to 86400000");
+  } else if (const auto* a = std::get_if<StartCapture>(&action)) {
+    if (a->every_ms < 1 || a->every_ms > 60'000)
+      return Fail(ErrorKind::kInvalidParams, "every_ms must be 1 to 60000");
+    if (a->count < 1) return Fail(ErrorKind::kInvalidParams, "count must be at least 1");
+    size_t total = 0;
+    for (int i = 0; i < count(); ++i) total += i == ch ? 0 : captures_[i].count;
+    if (a->count > kMaxCaptureSamples - std::min(total, kMaxCaptureSamples))
+      return Fail(ErrorKind::kLimit, "all captures together hold 2000 samples");
+  } else if (const auto* a = std::get_if<StartEdges>(&action)) {
+    if (a->duration_ms > kMaxDurationMs)
+      return Fail(ErrorKind::kInvalidParams, "duration_ms must be 0 to 86400000");
   }
   return {};
 }
@@ -187,6 +220,8 @@ Result<void> Engine::Apply(const Action& action) {
   if (auto ok = Check(action); !ok) return ok;
   // Parsing takes milliseconds on the target: time starts now.
   now_ = hal_.NowMs();
+  now_us_ = Extend(hal_.NowUs());
+  action_us_ = now_us_;
   return std::visit([this](const auto& a) { return Do(a); }, action);
 }
 
@@ -256,10 +291,13 @@ Result<void> Engine::WriteAnalog(int ch, double volts) {
   const uint16_t code = Code(ch, volts);
   ChannelState& s = states_[ch];
   if (o.device < 0) {
+    action_us_ = Extend(hal_.NowUs());
     hal_.AnalogWrite(o.output, code);
   } else {
     const DeviceDef& d = config_.devices[o.device];
     const BusDef& bus = config_.buses[d.bus];
+    // Thermocouple tables take a while; the clock starts at the bus.
+    action_us_ = Extend(hal_.NowUs());
     if (d.type == DeviceType::kMcp4725) {
       // Fast mode, normal power; the EEPROM is not touched.
       const uint8_t data[] = {static_cast<uint8_t>(code >> 8), static_cast<uint8_t>(code)};
@@ -444,6 +482,8 @@ void Engine::ApplySafeOutputs() {
       case Kind::kAnalog:
       case Kind::kThermocouple: ApplySafeAnalog(i); break;
       case Kind::kFreq: (void)Do(FreqStop{ch}); break;
+      case Kind::kAdc:
+      case Kind::kInput: break;
     }
   }
 }
@@ -451,6 +491,7 @@ void Engine::ApplySafeOutputs() {
 void Engine::MakeSafe(const char* reason) {
   now_ = hal_.NowMs();
   AbortSequence();
+  AbortMeasurement(std::string("outputs went safe: ") + reason);
   ApplySafeOutputs();
   safe_reason_ = reason;
   Push({Event::Type::kSafe, -1, reason});
@@ -511,6 +552,8 @@ void Engine::Tick() {
     lease_ms_ = 0;
     MakeSafe("lease");
   }
+  TickInputs();
+  TickMeasurement();
   for (int i = 0; i < count(); ++i) {
     if (def(i).kind == Kind::kDigital) TickDigital(i);
     if (def(i).kind == Kind::kFreq) TickFreq(i);
@@ -522,6 +565,304 @@ void Engine::Tick() {
       if (states_[i].safe_pending) ApplySafeAnalog(i);
   }
   TickSequence();
+}
+
+int64_t Engine::Extend(uint32_t us) const {
+  return now_us_ + static_cast<int32_t>(us - static_cast<uint32_t>(now_us_));
+}
+
+double Engine::AdcVolts(int ch, double code) const {
+  return code / kAdcFullCode * hal_.AdcFullVolts() * def(ch).gain + def(ch).offset_v;
+}
+
+Result<void> Engine::Do(const StartCapture& a) {
+  AdcCapture& c = captures_[a.ch];
+  c = {};
+  c.count = a.count;
+  c.every = a.every_ms;
+  c.codes.reserve(a.count);
+  c.start = now_us_;
+  return {};
+}
+
+Result<void> Engine::Do(const StartEdges& a) {
+  EdgeCapture& c = edges_[a.ch];
+  c = {};
+  c.log.reserve(kMaxEdgeLog);
+  c.running = true;
+  c.start = now_us_;
+  if (a.duration_ms > 0) c.end = now_us_ + int64_t{a.duration_ms} * 1000;
+  ArmEdge(a.ch);
+  return {};
+}
+
+Result<void> Engine::Do(const StopEdges& a) {
+  edges_[a.ch].running = false;
+  ArmEdge(a.ch);
+  return {};
+}
+
+bool Engine::MeasurementUses(int ch) const {
+  const Measurement& m = measurement_;
+  if (!m.active()) return false;
+  const bool by_response = m.response.type == Response::Type::kEdge ||
+                           m.response.type == Response::Type::kQuiet;
+  return (by_response && m.response.ch == ch) || (!m.stimulus.action && m.stimulus.ch == ch);
+}
+
+void Engine::ArmEdge(int ch) {
+  if (def(ch).kind == Kind::kInput)
+    hal_.EdgeEnable(def(ch).pin, edges_[ch].running || MeasurementUses(ch));
+}
+
+void Engine::FinishEdges(int ch) {
+  edges_[ch].running = false;
+  ArmEdge(ch);
+  Push({Event::Type::kChannelDone, ch, {}});
+}
+
+void Engine::OnEdge(const Edge& edge) {
+  const int ch = line_channel_[edge.line];
+  if (ch < 0) return;
+  const int64_t us = Extend(edge.us);
+  EdgeCapture& c = edges_[ch];
+  if (c.running && us >= c.start && (c.end == 0 || us <= c.end)) {
+    if (c.rising + c.falling > 0) {
+      const int64_t width = us - c.last_edge;
+      auto& min = edge.high ? c.min_low : c.min_high;
+      auto& max = edge.high ? c.max_low : c.max_high;
+      min = std::min(min.value_or(width), width);
+      max = std::max(max.value_or(width), width);
+      if (!edge.high && c.rising > 0) c.high_pending += width;
+    }
+    if (edge.high) {
+      if (c.rising++ == 0) c.first_rise = us;
+      c.last_rise = us;
+      c.high_sum += c.high_pending;
+      c.high_pending = 0;
+    } else {
+      ++c.falling;
+    }
+    c.last_edge = us;
+    if (c.log.size() < kMaxEdgeLog && us - c.start <= 0x7FFFFFFF)
+      c.log.push_back({static_cast<uint32_t>(us - c.start), edge.high});
+  }
+
+  Measurement& m = measurement_;
+  if (!m.active()) return;
+  // The response first: the same channel can be both, as for a pulse width.
+  if (m.response.ch == ch && us >= m.started) {
+    if (m.response.type == Response::Type::kQuiet) m.last_edge_us = us;
+    if (m.response.type == Response::Type::kEdge && m.stimulus_us && us >= *m.stimulus_us &&
+        Matches(m.response.edge, edge.high)) {
+      Respond(us);
+      return;
+    }
+  }
+  if (!m.stimulus.action && m.stimulus.ch == ch && us >= m.started &&
+      Matches(m.stimulus.edge, edge.high) && (m.stimulus.last || !m.stimulus_us))
+    m.stimulus_us = us;
+}
+
+void Engine::OnScan(std::span<const uint16_t> codes, int64_t us) {
+  std::copy(codes.begin(), codes.end(), latest_.begin());
+  latest_us_ = us;
+  for (int i = 0; i < count(); ++i) {
+    AdcCapture& c = captures_[i];
+    if (c.done() || us < c.start) continue;
+    c.group_sum += codes[def(i).adc_slot];
+    if (++c.in_group < c.every) continue;
+    c.codes.push_back(static_cast<uint16_t>(c.group_sum / c.every));
+    c.in_group = 0;
+    c.group_sum = 0;
+    if (c.done()) Push({Event::Type::kChannelDone, i, {}});
+  }
+  if (reading_ >= 0 && us >= read_from_) {
+    const uint16_t code = codes[def(reading_).adc_slot];
+    if (read_samples_++ == 0) read_min_ = read_max_ = code;
+    read_min_ = std::min(read_min_, code);
+    read_max_ = std::max(read_max_, code);
+    read_sum_ += code;
+    read_squares_ += static_cast<uint64_t>(code) * code;
+  }
+  const Measurement& m = measurement_;
+  const bool by_volts =
+      m.response.type == Response::Type::kAbove || m.response.type == Response::Type::kBelow;
+  if (m.active() && by_volts && m.stimulus_us && us >= *m.stimulus_us &&
+      ResponseSeen(AdcVolts(m.response.ch, codes[def(m.response.ch).adc_slot])))
+    Respond(us);
+}
+
+void Engine::TickInputs() {
+  now_us_ = Extend(hal_.NowUs());
+  // A bound, so that a flood cannot hold up the rest.
+  Edge edge;
+  for (int i = 0; i < 1000 && hal_.NextEdge(edge); ++i) OnEdge(edge);
+  if (const uint32_t flooded = hal_.FloodedLines()) {
+    for (int line = 0; line < 16; ++line) {
+      const int ch = line_channel_[line];
+      if (ch < 0 || !(flooded & (1u << line))) continue;
+      if (edges_[ch].running) {
+        edges_[ch].flooded = true;
+        FinishEdges(ch);
+      }
+      if (MeasurementUses(ch)) AbortMeasurement(def(ch).id + " has too many edges");
+      hal_.EdgeEnable(def(ch).pin, false);
+    }
+  }
+  std::array<uint16_t, kMaxAdc> codes;
+  const std::span<uint16_t> scan(codes.data(), adc_count_);
+  uint32_t us;
+  for (int i = 0; i < 512 && adc_count_ > 0 && hal_.NextScan(scan, us); ++i)
+    OnScan(scan, Extend(us));
+  for (int i = 0; i < count(); ++i)
+    if (edges_[i].running && edges_[i].end != 0 && now_us_ > edges_[i].end) FinishEdges(i);
+}
+
+Result<AdcStats> Engine::ReadAdc(int ch, uint32_t ms) {
+  if (def(ch).kind != Kind::kAdc) return Fail(ErrorKind::kInvalidParams, "not an adc channel");
+  if (!profile_.channels[ch].enabled)
+    return Fail(ErrorKind::kLimit, def(ch).id + " is disabled by the profile");
+  if (ms < 1 || ms > kMaxReadMs) return Fail(ErrorKind::kInvalidParams, "ms must be 1 to 100");
+  now_us_ = Extend(hal_.NowUs());
+  read_from_ = now_us_;
+  read_samples_ = 0;
+  read_sum_ = read_squares_ = 0;
+  reading_ = ch;
+  const uint32_t start = hal_.NowMs();
+  while (read_samples_ < ms && hal_.NowMs() - start < ms + 50) {
+    hal_.Idle();
+    Tick();
+  }
+  reading_ = -1;
+  if (read_samples_ == 0) return Fail(ErrorKind::kHardware, "the ADC gives no samples");
+  const double n = read_samples_;
+  const double scale = AdcVolts(ch, 1) - AdcVolts(ch, 0);
+  const double offset = AdcVolts(ch, 0);
+  const double mean = read_sum_ / n;
+  // Exact in integers: the difference of two big sums.
+  const double variance =
+      static_cast<double>(read_squares_ * read_samples_ - read_sum_ * read_sum_) / (n * n);
+  AdcStats s;
+  s.samples = read_samples_;
+  s.mean = mean * scale + offset;
+  s.ac_rms = std::sqrt(variance) * std::abs(scale);
+  s.rms = std::sqrt(s.mean * s.mean + s.ac_rms * s.ac_rms);
+  s.min = std::min(read_min_ * scale, read_max_ * scale) + offset;
+  s.max = std::max(read_min_ * scale, read_max_ * scale) + offset;
+  return s;
+}
+
+bool Engine::ResponseSeen(double volts) const {
+  const Response& r = measurement_.response;
+  return r.type == Response::Type::kAbove ? volts > r.volts : volts < r.volts;
+}
+
+Result<void> Engine::CheckNotThere(const Response& r) const {
+  if (r.type != Response::Type::kAbove && r.type != Response::Type::kBelow) return {};
+  if (!latest_us_) return Fail(ErrorKind::kFailedPrecondition, "no samples yet");
+  const double v = AdcVolts(r.ch, latest_[def(r.ch).adc_slot]);
+  if (r.type == Response::Type::kAbove ? v > r.volts : v < r.volts)
+    return Fail(ErrorKind::kFailedPrecondition,
+                def(r.ch).id + " is already there, at " + Num(v) + " V");
+  return {};
+}
+
+Result<void> Engine::Measure(Stimulus stimulus, Response response, uint32_t timeout_ms) {
+  if (measurement_.active())
+    return Fail(ErrorKind::kFailedPrecondition, "a measurement is already running");
+  if (timeout_ms < 1 || timeout_ms > kMaxMeasureMs)
+    return Fail(ErrorKind::kInvalidParams, "timeout_ms must be 1 to 600000");
+  auto check = [this](int ch, Kind kind) -> Result<void> {
+    if (def(ch).kind != kind)
+      return Fail(ErrorKind::kInvalidParams, def(ch).id + " is " + KindName(def(ch).kind) +
+                                                 " channel, not " + KindName(kind) + " channel");
+    if (!profile_.channels[ch].enabled)
+      return Fail(ErrorKind::kLimit, def(ch).id + " is disabled by the profile");
+    return {};
+  };
+  const bool by_volts =
+      response.type == Response::Type::kAbove || response.type == Response::Type::kBelow;
+  if (auto ok = check(response.ch, by_volts ? Kind::kAdc : Kind::kInput); !ok) return ok;
+  if (response.type == Response::Type::kQuiet &&
+      (response.quiet_ms < 1 || response.quiet_ms >= timeout_ms))
+    return Fail(ErrorKind::kInvalidParams, "quiet_ms must be at least 1 and below timeout_ms");
+  if (stimulus.action) {
+    if (auto ok = Check(*stimulus.action); !ok) return ok;
+  } else if (auto ok = check(stimulus.ch, Kind::kInput); !ok) {
+    return ok;
+  }
+  // What happened before does not count.
+  TickInputs();
+  if (auto ok = CheckNotThere(response); !ok) return ok;
+
+  measurement_ = {};
+  Measurement& m = measurement_;
+  m.stimulus = std::move(stimulus);
+  m.response = response;
+  m.started = now_us_ = Extend(hal_.NowUs());
+  m.timeout = int64_t{timeout_ms} * 1000;
+  m.status = Measurement::Status::kArming;
+  ArmEdge(response.ch);
+  if (!m.stimulus.action) {
+    ArmEdge(m.stimulus.ch);
+    m.status = Measurement::Status::kRunning;
+  } else if (response.type != Response::Type::kQuiet) {
+    Stimulate();
+    if (m.status == Measurement::Status::kAborted)
+      return Fail(ErrorKind::kFailedPrecondition, m.detail);
+  }
+  return {};
+}
+
+void Engine::Stimulate() {
+  measurement_.status = Measurement::Status::kRunning;
+  if (auto ok = Apply(*measurement_.stimulus.action); !ok) {
+    AbortMeasurement("stimulus: " + ok.error().message);
+    return;
+  }
+  measurement_.stimulus_us = action_us_;
+}
+
+void Engine::Respond(int64_t us) {
+  // A signal can fall quiet just before the stimulus.
+  measurement_.latency_us = std::max<int64_t>(0, us - *measurement_.stimulus_us);
+  EndMeasurement(Measurement::Status::kDone, {});
+}
+
+void Engine::AbortMeasurement(const std::string& why) {
+  if (measurement_.active()) EndMeasurement(Measurement::Status::kAborted, why);
+}
+
+void Engine::EndMeasurement(Measurement::Status status, std::string detail) {
+  measurement_.status = status;
+  measurement_.detail = std::move(detail);
+  ArmEdge(measurement_.response.ch);
+  if (!measurement_.stimulus.action) ArmEdge(measurement_.stimulus.ch);
+  Push({Event::Type::kMeasured, -1, {}});
+}
+
+void Engine::TickMeasurement() {
+  Measurement& m = measurement_;
+  if (!m.active()) return;
+  if (m.status == Measurement::Status::kArming && m.last_edge_us) Stimulate();
+  if (!m.active()) return;
+  if (m.response.type == Response::Type::kQuiet && m.last_edge_us && m.stimulus_us) {
+    // Only silence after the stimulus counts; the signal may also die with it.
+    const int64_t from = std::max(*m.last_edge_us, *m.stimulus_us);
+    if (now_us_ - from >= int64_t{m.response.quiet_ms} * 1000) {
+      Respond(*m.last_edge_us);
+      return;
+    }
+  }
+  if (now_us_ - m.started < m.timeout) return;
+  const char* why = "no response";
+  if (m.status == Measurement::Status::kArming) {
+    why = "the response channel had no edges to begin with";
+  } else if (!m.stimulus_us) {
+    why = "no stimulus";
+  }
+  EndMeasurement(Measurement::Status::kTimeout, why);
 }
 
 void Engine::TickDigital(int ch) {

@@ -5,11 +5,21 @@
 
 namespace fixa {
 
+struct Edge {
+  uint32_t us;
+  uint8_t line;  // the number of the pin: PC3 and PB3 are both 3
+  bool high;
+};
+
 class Hal {
  public:
   virtual ~Hal() = default;
   // Milliseconds since boot; wraps.
   virtual uint32_t NowMs() = 0;
+  // Microseconds on the same clock; wraps.
+  virtual uint32_t NowUs() = 0;
+  // Called over and over while a request waits for samples.
+  virtual void Idle() {}
 
   // Releases everything, then sets up the pins and buses of `config`. Digital
   // pins start high impedance, relays open, analog at code 0, frequencies low.
@@ -37,6 +47,19 @@ class Hal {
   virtual void FreqStop(uint8_t timer) = 0;
   // Only meaningful after FreqStart with pulses > 0.
   virtual bool FreqPulsesDone(uint8_t timer) = 0;
+
+  // Both edges of a pin. One pin per line at a time.
+  virtual void EdgeEnable(Pin pin, bool on) = 0;
+  // The oldest edge not yet seen.
+  virtual bool NextEdge(Edge& edge) = 0;
+  // Lines, as a mask, that had more edges than fit and were turned off.
+  virtual uint32_t FloodedLines() = 0;
+
+  // The oldest scan not yet seen: a code up to kAdcFullCode per ADC slot, and
+  // when it was taken.
+  virtual bool NextScan(std::span<uint16_t> codes, uint32_t& us) = 0;
+  // Volts at kAdcFullCode.
+  virtual float AdcFullVolts() = 0;
 
   // True if the device acknowledged everything. No data: just looks for it.
   virtual bool I2cWrite(const BusDef& bus, uint8_t address, std::span<const uint8_t> data) = 0;

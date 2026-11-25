@@ -59,9 +59,21 @@ All have `id`, `type` and optionally `description`.
 | | `min`, `max`: volts at the DUT for zero and full scale, if there is an amplifier |
 | `freq` | `pin`: PA0, PA6, PB8 or PB9; `pin_b`: PA7, for quadrature with PA6 |
 | `thermocouple` | see below |
+| `adc` | `pin`, or `monitor`; `gain`, `offset_v`: volts at the DUT = gain × volts at the pin + offset |
+| `input` | `pin`, or `monitor`; `pull`: `none` (default), `up`, `down` |
 
 Digital and relay pins: PA0, PA1, PA4–PA10, PA15, PB0–PB15, PC0–PC12, PD0–PD6, PD8, PD9.
 The rest is reserved for USB, SWD, the ST-LINK, the crystal and the Nucleo's button.
+
+ADC pins: PA0, PA1, PA4–PA7, PB0–PB2, PB10–PB12, PC4, PC5; sources up to some 10 kΩ, 0 to 3.3 V, no
+more. All are sampled 1000 times a second, each time for about 46 µs. Voltages are relative to the
+chip's factory calibrated reference, not to `vdd`. Faster signals alias.
+
+Inputs can be any digital pin, but each pin number once: PC3 and PB3 exclude each other.
+
+`monitor` names a channel defined before and looks at its pin: an `input` at a `digital`, `relay` or
+`freq` channel, an `adc` at an `analog` or `thermocouple` channel on PA4 or PA5. With it the fixture
+tests itself, and sees who else drives an open drain line.
 
 ## Thermocouples
 
@@ -87,3 +99,7 @@ that just covers the range gives about 0.3 °C per step for type K over its full
 finer steps. Measure `gain` and `offset_mv` with a meter: resistor tolerance is the main error.
 Break detection can be tested with a relay in series. The divider's resistance (some 10 Ω for R2) is
 in the path of the DUT's break detection current.
+
+Many front ends bias the couple, the MAX31856 to about 0.7 V on T−. **The simulator must float
+there**: an isolated supply and an I2C isolator for the DAC. A grounded divider pulls the bias down.
+A circuit: [safekiln.md](safekiln.md#thermocouple-modules).

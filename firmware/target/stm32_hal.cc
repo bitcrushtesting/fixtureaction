@@ -22,6 +22,17 @@ constexpr uint32_t kPwm2 = 7u << TIM_CCMR1_OC1M_Pos;
 
 volatile uint32_t pulses_left[4];
 
+// Edges from the interrupt to the main loop, which can be busy for a while.
+constexpr uint32_t kEdgeRing = 2048;
+// Bits 0-26 microseconds (2 minutes), then the line and the level.
+constexpr uint32_t kEdgeUsMask = (1u << 27) - 1;
+uint32_t edge_ring[kEdgeRing];
+volatile uint32_t edge_head = 0;
+volatile uint32_t edge_tail = 0;
+volatile uint32_t edge_flooded = 0;
+uint32_t edge_ms = 0;
+uint32_t edges_in_ms = 0;
+
 enum class Mode : uint32_t { kInput = 0, kOutput = 1, kAlternate = 2, kAnalog = 3 };
 
 GPIO_TypeDef* Port(Pin pin) {
@@ -150,8 +161,51 @@ void CountPulse(int index) {
   if (left == 1) t->DIER = 0;
 }
 
+void PutEdge(uint32_t us, uint32_t line, bool high) {
+  edge_ring[edge_head % kEdgeRing] =
+      (us & kEdgeUsMask) | line << 27 | static_cast<uint32_t>(high) << 31;
+  edge_head = edge_head + 1;
+}
+
+void EdgeInterrupt(uint32_t mask) {
+  const uint32_t us = Micros();
+  const uint32_t rising = EXTI->RPR1 & mask;
+  const uint32_t falling = EXTI->FPR1 & mask;
+  EXTI->RPR1 = rising;
+  EXTI->FPR1 = falling;
+  for (uint32_t lines = rising | falling; lines != 0; lines &= lines - 1) {
+    const uint32_t bit = lines & -lines;
+    uint32_t line = 0;
+    while (!(bit >> line & 1)) ++line;
+    const uint32_t ms = Millis();
+    if (ms != edge_ms) {
+      edge_ms = ms;
+      edges_in_ms = 0;
+    }
+    edges_in_ms += 1;
+    if (edges_in_ms > kMaxEdgesPerMs || edge_head - edge_tail > kEdgeRing - 2) {
+      EXTI->IMR1 = EXTI->IMR1 & ~bit;
+      edge_flooded = edge_flooded | bit;
+      continue;
+    }
+    if ((rising & bit) && (falling & bit)) {
+      // Too short to tell apart: the level now says which came last.
+      GPIO_TypeDef* const ports[] = {GPIOA, GPIOB, GPIOC, GPIOD};
+      const uint32_t port = EXTI->EXTICR[line / 4] >> (8 * (line % 4)) & 3;
+      const bool high = (ports[port]->IDR & bit) != 0;
+      PutEdge(us, line, !high);
+      PutEdge(us, line, high);
+    } else {
+      PutEdge(us, line, (rising & bit) != 0);
+    }
+  }
+}
+
 }  // namespace
 
+extern "C" void EXTI0_1_IRQHandler() { EdgeInterrupt(0x0003); }
+extern "C" void EXTI2_3_IRQHandler() { EdgeInterrupt(0x000C); }
+extern "C" void EXTI4_15_IRQHandler() { EdgeInterrupt(0xFFF0); }
 extern "C" void TIM2_IRQHandler() { CountPulse(0); }
 extern "C" void TIM3_TIM4_IRQHandler() { CountPulse(1); }
 extern "C" void TIM16_FDCAN_IT0_IRQHandler() { CountPulse(2); }
@@ -172,7 +226,8 @@ void Stm32Hal::Init() {
                  RCC_APBENR1_TIM7EN | RCC_APBENR1_DAC1EN | RCC_APBENR1_I2C1EN |
                  RCC_APBENR1_I2C2EN | RCC_APBENR1_SPI2EN;
   RCC->APBENR2 = RCC->APBENR2 | RCC_APBENR2_SYSCFGEN | RCC_APBENR2_TIM1EN |
-                 RCC_APBENR2_TIM16EN | RCC_APBENR2_TIM17EN | RCC_APBENR2_SPI1EN;
+                 RCC_APBENR2_TIM16EN | RCC_APBENR2_TIM17EN | RCC_APBENR2_SPI1EN | RCC_APBENR2_TIM15EN |
+                 RCC_APBENR2_ADCEN;
   (void)RCC->APBENR2;
 
   // Releases the USB-C dead battery pull-downs on PA8, PB15, PD0 and PD2.
@@ -192,10 +247,152 @@ void Stm32Hal::Init() {
 
   for (uint8_t i = 2; i < 4; ++i) kFreqTimer[i]->BDTR = TIM_BDTR_MOE;
   for (const IRQn_Type irq :
-       {TIM2_IRQn, TIM3_TIM4_IRQn, TIM16_FDCAN_IT0_IRQn, TIM17_FDCAN_IT1_IRQn}) {
+       {TIM2_IRQn, TIM3_TIM4_IRQn, TIM16_FDCAN_IT0_IRQn, TIM17_FDCAN_IT1_IRQn, EXTI0_1_IRQn,
+        EXTI2_3_IRQn, EXTI4_15_IRQn}) {
     NVIC_SetPriority(irq, 0);
     NVIC_EnableIRQ(irq);
   }
+
+  // ADC: 32 MHz, 16 times oversampled, started by TIM15 every millisecond.
+  // About 46 us per input.
+  ADC1->CFGR2 = (1u << ADC_CFGR2_CKMODE_Pos) | ADC_CFGR2_OVSE | (3u << ADC_CFGR2_OVSR_Pos);
+  ADC1->CR = ADC_CR_ADVREGEN;
+  DelayUs(50);
+  ADC1->CR = ADC1->CR | ADC_CR_ADCAL;
+  while (ADC1->CR & ADC_CR_ADCAL) {
+  }
+  DelayUs(2);
+  ADC1_COMMON->CCR = ADC1_COMMON->CCR | ADC_CCR_VREFEN;
+  ADC1->ISR = ADC_ISR_ADRDY;
+  ADC1->CR = ADC1->CR | ADC_CR_ADEN;
+  while (!(ADC1->ISR & ADC_ISR_ADRDY)) {
+  }
+  // 79.5 cycles; 160.5 for the reference, input 13.
+  ADC1->SMPR = 6u | (7u << 4) | (1u << (8 + 13));
+  DMAMUX1_Channel2->CCR = 5;
+  TIM15->PSC = 63;
+  TIM15->ARR = kScanUs - 1;
+  TIM15->CR2 = 2u << TIM_CR2_MMS_Pos;
+}
+
+uint32_t Stm32Hal::NowUs() { return Micros(); }
+
+// Reading the ADC takes up to 0.15 s; the watchdog has 2 s.
+void Stm32Hal::Idle() {}
+
+void Stm32Hal::EdgeEnable(Pin pin, bool on) {
+  const uint32_t bit = Bit(pin);
+  const uint32_t n = pin % 16;
+  __disable_irq();
+  const bool was_on = (EXTI->IMR1 & bit) != 0;
+  if (on && !was_on) {
+    const int shift = 8 * (n % 4);
+    EXTI->EXTICR[n / 4] =
+        (EXTI->EXTICR[n / 4] & ~(0xFFu << shift)) | (static_cast<uint32_t>(pin / 16) << shift);
+    EXTI->RTSR1 = EXTI->RTSR1 | bit;
+    EXTI->FTSR1 = EXTI->FTSR1 | bit;
+    EXTI->RPR1 = bit;
+    EXTI->FPR1 = bit;
+    edge_flooded = edge_flooded & ~bit;
+    EXTI->IMR1 = EXTI->IMR1 | bit;
+  } else if (!on) {
+    EXTI->IMR1 = EXTI->IMR1 & ~bit;
+    EXTI->RTSR1 = EXTI->RTSR1 & ~bit;
+    EXTI->FTSR1 = EXTI->FTSR1 & ~bit;
+  }
+  __enable_irq();
+}
+
+bool Stm32Hal::NextEdge(Edge& edge) {
+  if (edge_head == edge_tail) return false;
+  const uint32_t raw = edge_ring[edge_tail % kEdgeRing];
+  const uint32_t now = Micros();
+  edge = {now - ((now - raw) & kEdgeUsMask), static_cast<uint8_t>(raw >> 27 & 15),
+          raw >> 31 != 0};
+  edge_tail = edge_tail + 1;
+  return true;
+}
+
+uint32_t Stm32Hal::FloodedLines() {
+  if (edge_flooded == 0) return 0;
+  __disable_irq();
+  const uint32_t lines = edge_flooded;
+  edge_flooded = 0;
+  __enable_irq();
+  return lines;
+}
+
+void Stm32Hal::StopAdc() {
+  TIM15->CR1 = 0;
+  if (ADC1->CR & ADC_CR_ADSTART) {
+    ADC1->CR = ADC1->CR | ADC_CR_ADSTP;
+    while (ADC1->CR & ADC_CR_ADSTP) {
+    }
+  }
+  DMA1_Channel3->CCR = 0;
+  scan_size_ = 0;
+}
+
+void Stm32Hal::StartAdc(const Config& config) {
+  constexpr uint32_t kRef = 1u << 13;
+  uint32_t inputs = 0;
+  for (const ChannelDef& c : config.channels)
+    if (c.kind == Kind::kAdc) inputs |= 1u << c.adc_input;
+  if (inputs == 0) return;
+  inputs |= kRef;
+  auto place = [inputs](uint32_t input) {
+    return static_cast<uint8_t>(__builtin_popcount(inputs & ((1u << input) - 1)));
+  };
+  for (const ChannelDef& c : config.channels)
+    if (c.kind == Kind::kAdc) scan_at_[c.adc_slot] = place(c.adc_input);
+  scan_ref_at_ = place(13);
+  scan_size_ = static_cast<uint32_t>(__builtin_popcount(inputs));
+  scan_next_ = 0;
+  ref_code_ = 0;
+
+  ADC1->CFGR1 = ADC_CFGR1_DMAEN | ADC_CFGR1_DMACFG | ADC_CFGR1_OVRMOD | ADC_CFGR1_EXTEN_0 |
+                (4u << ADC_CFGR1_EXTSEL_Pos);
+  if (ADC1->CHSELR != inputs) {
+    ADC1->ISR = ADC_ISR_CCRDY;
+    ADC1->CHSELR = inputs;
+    while (!(ADC1->ISR & ADC_ISR_CCRDY)) {
+    }
+  }
+  ADC1->ISR = ADC_ISR_OVR | ADC_ISR_EOS | ADC_ISR_EOC;
+  DMA1_Channel3->CPAR = reinterpret_cast<uint32_t>(&ADC1->DR);
+  DMA1_Channel3->CMAR = reinterpret_cast<uint32_t>(scan_.data());
+  DMA1_Channel3->CNDTR = kScans * scan_size_;
+  DMA1_Channel3->CCR = DMA_CCR_MSIZE_0 | DMA_CCR_PSIZE_0 | DMA_CCR_MINC | DMA_CCR_CIRC | DMA_CCR_EN;
+  ADC1->CR = ADC1->CR | ADC_CR_ADSTART;
+  TIM15->CNT = 0;
+  TIM15->CR1 = TIM_CR1_CEN;
+  scan_next_us_ = Micros() + kScanUs;
+}
+
+bool Stm32Hal::NextScan(std::span<uint16_t> codes, uint32_t& us) {
+  if (scan_size_ == 0) return false;
+  const uint32_t total = kScans * scan_size_;
+  const uint32_t written = (total - DMA1_Channel3->CNDTR) / scan_size_ % kScans;
+  const uint32_t now = Micros();
+  // The DMA is about to overtake, or has: forget all and start at the newest.
+  const int32_t behind = static_cast<int32_t>(now - scan_next_us_);
+  if (behind > static_cast<int32_t>((kScans - 8) * kScanUs)) {
+    const uint32_t steps = static_cast<uint32_t>(behind) / kScanUs - 2;
+    scan_next_ = (scan_next_ + steps) % kScans;
+    scan_next_us_ += steps * kScanUs;
+  }
+  if (scan_next_ == written) return false;
+  const uint16_t* scan = &scan_[scan_next_ * scan_size_];
+  for (size_t i = 0; i < codes.size(); ++i) codes[i] = scan[scan_at_[i]];
+  // The factory measured the reference at 3.0 V supply.
+  const float ref = scan[scan_ref_at_];
+  ref_code_ = ref_code_ == 0 ? ref : ref_code_ + (ref - ref_code_) / 64;
+  const auto cal = *reinterpret_cast<const volatile uint16_t*>(0x1FFF75AA);
+  if (ref_code_ > 0) full_volts_ = 3.0f * static_cast<float>(cal) * 16.0f / ref_code_;
+  us = scan_next_us_;
+  scan_next_ = (scan_next_ + 1) % kScans;
+  scan_next_us_ += kScanUs;
+  return true;
 }
 
 uint32_t Stm32Hal::NowMs() { return Millis(); }
@@ -203,6 +400,10 @@ uint32_t Stm32Hal::NowMs() { return Millis(); }
 void Stm32Hal::Configure(const Config& config) {
   // Everything off and released. Not touched: ST-LINK serial port, USB, SWD,
   // and the pins that cannot be configured.
+  StopAdc();
+  EXTI->IMR1 = EXTI->IMR1 & ~0xFFFFu;
+  edge_tail = edge_head;
+  edge_flooded = 0;
   I2C1->CR1 = 0;
   I2C2->CR1 = 0;
   SPI1->CR1 = 0;
@@ -249,6 +450,13 @@ void Stm32Hal::Configure(const Config& config) {
         SetAlternate(c.pin, c.timer == 1 ? 1 : 2);
         if (c.pin_b != kNoPin) SetAlternate(c.pin_b, 1);
         break;
+      case Kind::kAdc:
+        break;  // analog already, or as its channel has set it
+      case Kind::kInput:
+        if (c.monitor) break;
+        Port(c.pin)->PUPDR = Port(c.pin)->PUPDR | static_cast<uint32_t>(c.pull) << (2 * (c.pin % 16));
+        SetMode(c.pin, Mode::kInput);
+        break;
     }
   }
   // Chip selects before the clocks.
@@ -258,6 +466,7 @@ void Stm32Hal::Configure(const Config& config) {
     SetMode(d.cs, Mode::kOutput);
   }
   for (const BusDef& bus : config.buses) ConfigureBus(bus);
+  StartAdc(config);
 }
 
 void Stm32Hal::ConfigureBus(const BusDef& bus) {

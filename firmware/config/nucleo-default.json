@@ -24,6 +24,11 @@
     {"id": "FREQ1", "type": "freq", "pin": "PA0"},
     {"id": "FREQ2", "type": "freq", "pin": "PA6", "pin_b": "PA7"},
     {"id": "FREQ3", "type": "freq", "pin": "PB8"},
-    {"id": "FREQ4", "type": "freq", "pin": "PB9"}
+    {"id": "FREQ4", "type": "freq", "pin": "PB9"},
+    {"id": "AIN1", "type": "adc", "pin": "PA1"},
+    {"id": "IN1", "type": "input", "pin": "PC8", "pull": "down"},
+    {"id": "IN2", "type": "input", "pin": "PC9", "pull": "down"},
+    {"id": "IN3", "type": "input", "pin": "PC10", "pull": "down"},
+    {"id": "IN4", "type": "input", "pin": "PC11", "pull": "down"}
   ]
 }

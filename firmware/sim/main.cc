@@ -31,6 +31,14 @@ int main() {
 
   const auto start = std::chrono::steady_clock::now();
   fixa::SimHal hal;
+  auto update_time = [&] {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+    hal.now_ms = static_cast<uint32_t>(us / 1000);
+    hal.us = static_cast<uint32_t>(us % 1000);
+  };
+  hal.idle = update_time;
   fixa::Engine engine(hal);
   fixa::Api api(engine, "SIM");
   api.Boot();
@@ -52,9 +60,7 @@ int main() {
   while (true) {
     pollfd p{fd, POLLIN, 0};
     poll(&p, 1, 1);
-    hal.now_ms = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now() - start)
-                                           .count());
+    update_time();
     engine.Tick();
     char buffer[512];
     const ssize_t n = read(fd, buffer, sizeof buffer);

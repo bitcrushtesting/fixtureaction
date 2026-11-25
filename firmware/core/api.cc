@@ -2,6 +2,8 @@
 
 #include <ArduinoJson.h>
 
+#include <cmath>
+
 #include "config.h"
 #include "json_reader.h"
 #include "thermocouple.h"
@@ -49,6 +51,8 @@ const char* Name(Kind kind) {
     case Kind::kAnalog: return "analog";
     case Kind::kFreq: return "freq";
     case Kind::kThermocouple: return "thermocouple";
+    case Kind::kAdc: return "adc";
+    case Kind::kInput: return "input";
   }
   return "";
 }
@@ -93,7 +97,7 @@ uint8_t GetChannel(Reader& r, const Engine& engine) {
   const std::string name = r.Text("channel");
   if (r.failed()) return 0;
   if (auto ch = engine.Find(name)) return *ch;
-  r.Problem("no channel '" + name + "'; see system.channels", ErrorKind::kNotFound);
+  r.Problem("no channel " + Quote(name) + "; see system.channels", ErrorKind::kNotFound);
   return 0;
 }
 
@@ -187,8 +191,27 @@ Result<Action> ParseAction(const Engine& e, std::string_view method, JsonVariant
     a.duration_ms = r.Uint("duration_ms");
     return done(r, a);
   }
+  if (method == "adc.capture") {
+    Reader r(json, {"channel", "count", "every_ms"});
+    StartCapture a{};
+    a.ch = GetChannel(r, e);
+    a.count = r.Uint("count");
+    a.every_ms = r.Uint("every_ms", 1);
+    return done(r, a);
+  }
+  if (method == "edge.start") {
+    Reader r(json, {"channel", "duration_ms"});
+    StartEdges a{};
+    a.ch = GetChannel(r, e);
+    a.duration_ms = r.Uint("duration_ms", 0);
+    return done(r, a);
+  }
+  if (method == "edge.stop") {
+    Reader r(json, {"channel"});
+    return done(r, StopEdges{GetChannel(r, e)});
+  }
   known = false;
-  return Fail(ErrorKind::kInvalidParams, "'" + std::string(method) + "' cannot be a step");
+  return Fail(ErrorKind::kInvalidParams, Quote(method) + " cannot be a step");
 }
 
 void WriteState(Engine& e, int ch, JsonObject out) {
@@ -231,6 +254,23 @@ void WriteState(Engine& e, int ch, JsonObject out) {
       if (s.mode == FreqMode::kSweep) out["to_hz"] = s.to;
       if (s.mode == FreqMode::kQuadrature) out["reverse"] = s.reverse;
       break;
+    case Kind::kAdc:
+      if (const AdcCapture& c = e.capture(ch); c.count > 0) {
+        out["captured"] = c.codes.size();
+        out["count"] = c.count;
+      }
+      break;
+    case Kind::kInput: {
+      out["pin"] = e.ReadDigital(ch) ? "high" : "low";
+      const EdgeCapture& c = e.edges(ch);
+      out["capturing"] = c.running;
+      if (c.start != 0 || c.running) {
+        out["rising"] = c.rising;
+        out["falling"] = c.falling;
+      }
+      if (c.flooded) out["flooded"] = true;
+      break;
+    }
   }
 }
 
@@ -268,7 +308,8 @@ Result<void> Channels(Api& api, JsonVariantConst params, JsonVariant out) {
     if (d.out.device >= 0) o["device"] = e.config().devices[d.out.device].id;
     if (!c.enabled) o["enabled"] = false;
     if (d.kind == Kind::kThermocouple) o["couple"] = std::string(1, d.couple);
-    if (d.kind != Kind::kDigital && d.kind != Kind::kRelay) {
+    if (d.monitor) o["monitor"] = true;
+    if (d.kind != Kind::kDigital && d.kind != Kind::kRelay && d.kind != Kind::kInput) {
       o["min"] = c.min;
       o["max"] = c.max;
     }
@@ -319,9 +360,178 @@ Result<void> DigitalRead(Api& api, JsonVariantConst params, JsonVariant out) {
   Reader r(params, {"channel"});
   const uint8_t ch = GetChannel(r, e);
   if (auto ok = r.status(); !ok) return ok;
-  if (e.config().channels[ch].kind != Kind::kDigital)
-    return Fail(ErrorKind::kInvalidParams, "not a digital channel");
+  const Kind kind = e.config().channels[ch].kind;
+  if (kind != Kind::kDigital && kind != Kind::kInput)
+    return Fail(ErrorKind::kInvalidParams, "not a digital or input channel");
   WriteState(e, ch, out.to<JsonObject>());
+  return {};
+}
+
+// The channel of a read request, which must be of this kind.
+Result<uint8_t> Readable(const Engine& e, Reader& r, Kind kind) {
+  const uint8_t ch = GetChannel(r, e);
+  if (auto ok = r.status(); !ok) return std::unexpected(ok.error());
+  if (e.config().channels[ch].kind != kind)
+    return Fail(ErrorKind::kInvalidParams, std::string("not of type ") + Name(kind));
+  if (!e.profile().channels[ch].enabled)
+    return Fail(ErrorKind::kLimit, "disabled by the profile");
+  return ch;
+}
+
+// 0.1 mV is below the noise; keeps long lists short.
+double Round(double volts) { return std::round(volts * 1e4) / 1e4; }
+
+Result<void> AdcRead(Api& api, JsonVariantConst params, JsonVariant out) {
+  Engine& e = api.engine();
+  Reader r(params, {"channel", "ms"});
+  const uint32_t ms = r.Uint("ms", 20);
+  auto ch = Readable(e, r, Kind::kAdc);
+  if (!ch) return std::unexpected(ch.error());
+  auto s = e.ReadAdc(*ch, ms);
+  if (!s) return std::unexpected(s.error());
+  out["channel"] = e.config().channels[*ch].id;
+  out["volts"] = Round(s->mean);
+  out["min_v"] = Round(s->min);
+  out["max_v"] = Round(s->max);
+  out["rms_v"] = Round(s->rms);
+  out["ac_rms_v"] = Round(s->ac_rms);
+  out["samples"] = s->samples;
+  return {};
+}
+
+Result<void> AdcFetch(Api& api, JsonVariantConst params, JsonVariant out) {
+  Engine& e = api.engine();
+  Reader r(params, {"channel", "offset", "count"});
+  const uint32_t offset = r.Uint("offset", 0);
+  const uint32_t count = r.Uint("count", kMaxFetch);
+  if (count > kMaxFetch) r.Problem("'count' must be at most 250");
+  auto ch = Readable(e, r, Kind::kAdc);
+  if (!ch) return std::unexpected(ch.error());
+  const AdcCapture& c = e.capture(*ch);
+  out["channel"] = e.config().channels[*ch].id;
+  out["captured"] = c.codes.size();
+  out["count"] = c.count;
+  out["every_ms"] = c.every;
+  JsonArray volts = out["volts"].to<JsonArray>();
+  for (size_t i = offset; i < c.codes.size() && i < size_t{offset} + count; ++i)
+    volts.add(Round(e.AdcVolts(*ch, c.codes[i])));
+  return {};
+}
+
+Result<void> EdgeRead(Api& api, JsonVariantConst params, JsonVariant out) {
+  Engine& e = api.engine();
+  Reader r(params, {"channel", "offset", "count"});
+  const uint32_t offset = r.Uint("offset", 0);
+  const uint32_t count = r.Uint("count", 0);
+  if (count > kMaxEdgeFetch) r.Problem("'count' must be at most 64");
+  auto ch = Readable(e, r, Kind::kInput);
+  if (!ch) return std::unexpected(ch.error());
+  WriteState(e, *ch, out.to<JsonObject>());
+  const EdgeCapture& c = e.edges(*ch);
+  auto width = [&](const char* key, const std::optional<int64_t>& us) {
+    if (us) out[key] = *us;
+  };
+  width("min_high_us", c.min_high);
+  width("max_high_us", c.max_high);
+  width("min_low_us", c.min_low);
+  width("max_low_us", c.max_low);
+  if (c.rising >= 2) {
+    const double span = static_cast<double>(c.last_rise - c.first_rise);
+    if (span > 0) {
+      out["hz"] = (c.rising - 1) * 1e6 / span;
+      out["duty"] = c.high_sum / span;
+    }
+  }
+  if (c.rising + c.falling > 0) out["last_edge_us"] = c.last_edge - c.start;
+  out["logged"] = c.log.size();
+  if (count == 0) return {};
+  JsonArray list = out["edges"].to<JsonArray>();
+  for (size_t i = offset; i < c.log.size() && i < size_t{offset} + count; ++i) {
+    JsonObject o = list.add<JsonObject>();
+    o["us"] = static_cast<uint32_t>(c.log[i].us);
+    o["to"] = c.log[i].high ? "high" : "low";
+  }
+  return {};
+}
+
+void WriteMeasurement(const Measurement& m, JsonVariant out) {
+  const char* status = "none";
+  switch (m.status) {
+    case Measurement::Status::kNone: break;
+    case Measurement::Status::kArming:
+    case Measurement::Status::kRunning: status = "running"; break;
+    case Measurement::Status::kDone: status = "done"; break;
+    case Measurement::Status::kTimeout: status = "timeout"; break;
+    case Measurement::Status::kAborted: status = "aborted"; break;
+  }
+  out["status"] = status;
+  if (m.status == Measurement::Status::kDone) {
+    out["latency_us"] = m.latency_us;
+    const bool volts = m.response.type == Response::Type::kAbove ||
+                       m.response.type == Response::Type::kBelow;
+    out["resolution_us"] = volts ? kScanUs : 1;
+  }
+  if (!m.detail.empty()) out["detail"] = m.detail;
+}
+
+Result<void> MeasureLatency(Api& api, JsonVariantConst params, JsonVariant out) {
+  Engine& e = api.engine();
+  Reader r(params, {"stimulus", "response", "timeout_ms"});
+  const uint32_t timeout = r.Uint("timeout_ms");
+  for (const char* key : {"stimulus", "response"})
+    if (!params[key].is<JsonObjectConst>()) r.Problem(std::string("'") + key + "' must be an object");
+  if (auto ok = r.status(); !ok) return ok;
+
+  Stimulus stimulus;
+  JsonVariantConst sj = params["stimulus"];
+  Reader sr(sj, {"method", "params", "channel", "edge", "pick"});
+  if (sr.has("method")) {
+    for (const char* key : {"channel", "edge", "pick"})
+      if (sr.has(key)) sr.Problem("a stimulus is a method or an edge, not both");
+    const std::string method = sr.Text("method");
+    if (auto ok = sr.status(); !ok) return Fail(ok.error().kind, "stimulus: " + ok.error().message);
+    bool known = false;
+    auto action = ParseAction(e, method, sj["params"], known);
+    if (!action) return Fail(action.error().kind, "stimulus: " + action.error().message);
+    stimulus.action = *action;
+  } else {
+    if (sr.has("params")) sr.Problem("'params' needs a 'method'");
+    stimulus.ch = GetChannel(sr, e);
+    stimulus.edge = static_cast<EdgeKind>(sr.Choice("edge", {"rising", "falling", "any"}));
+    stimulus.last = sr.Choice("pick", {"first", "last"}, 0) == 1;
+    if (auto ok = sr.status(); !ok) return Fail(ok.error().kind, "stimulus: " + ok.error().message);
+  }
+
+  Response response;
+  Reader rr(params["response"], {"channel", "edge", "quiet_ms", "above_v", "below_v"});
+  response.ch = GetChannel(rr, e);
+  const int kinds = rr.has("edge") + rr.has("quiet_ms") + rr.has("above_v") + rr.has("below_v");
+  if (kinds != 1) rr.Problem("needs one of: edge, quiet_ms, above_v, below_v");
+  if (rr.has("edge")) {
+    response.edge = static_cast<EdgeKind>(rr.Choice("edge", {"rising", "falling", "any"}));
+  } else if (rr.has("quiet_ms")) {
+    response.type = Response::Type::kQuiet;
+    response.quiet_ms = rr.Uint("quiet_ms");
+  } else {
+    response.type = rr.has("above_v") ? Response::Type::kAbove : Response::Type::kBelow;
+    response.volts = rr.Number(rr.has("above_v") ? "above_v" : "below_v");
+  }
+  if (auto ok = rr.status(); !ok) return Fail(ok.error().kind, "response: " + ok.error().message);
+  if (auto ok = e.Measure(std::move(stimulus), response, timeout); !ok) return ok;
+  WriteMeasurement(e.measurement(), out);
+  return {};
+}
+
+Result<void> MeasureResult(Api& api, JsonVariantConst params, JsonVariant out) {
+  if (auto ok = NoParams(params); !ok) return ok;
+  WriteMeasurement(api.engine().measurement(), out);
+  return {};
+}
+
+Result<void> MeasureAbort(Api& api, JsonVariantConst params, JsonVariant out) {
+  if (auto ok = NoParams(params); !ok) return ok;
+  api.engine().AbortMeasurement("request");
+  WriteMeasurement(api.engine().measurement(), out);
   return {};
 }
 
@@ -402,7 +612,7 @@ Result<void> ProfileLoad(Api& api, JsonVariantConst params, JsonVariant out) {
   for (JsonPairConst kv : params["channels"].as<JsonObjectConst>()) {
     const std::string id = kv.key().c_str();
     const int ch = find_id(id);
-    if (ch < 0) return Fail(ErrorKind::kNotFound, "no channel '" + id + "'");
+    if (ch < 0) return Fail(ErrorKind::kNotFound, "no channel " + Quote(id));
     const ChannelDef& d = channels[ch];
     ChannelConfig& c = p.channels[ch];
     Reader cr(kv.value(), {"alias", "description", "enabled", "min", "max", "safe"});
@@ -414,7 +624,8 @@ Result<void> ProfileLoad(Api& api, JsonVariantConst params, JsonVariant out) {
     c.safe = GetLevel(cr, "safe", Level::kHighZ);
     if (cr.has("safe") && d.kind != Kind::kDigital)
       cr.Problem("'safe' is for digital channels only");
-    const bool ranged = d.kind != Kind::kDigital && d.kind != Kind::kRelay;
+    const bool ranged = d.kind == Kind::kAnalog || d.kind == Kind::kFreq ||
+                        d.kind == Kind::kThermocouple;
     if ((cr.has("min") || cr.has("max")) && !ranged)
       cr.Problem("'min' and 'max' are for analog, frequency and thermocouple channels");
     if (!(c.min >= d.min && c.max <= d.max && c.min <= c.max))
@@ -533,7 +744,7 @@ Result<void> BusScan(Api& api, JsonVariantConst params, JsonVariant out) {
       if (api.engine().hal().I2cWrite(bus, a, {})) found.add(a);
     return {};
   }
-  return Fail(ErrorKind::kNotFound, "no I2C bus '" + id + "' is configured");
+  return Fail(ErrorKind::kNotFound, "no I2C bus " + Quote(id) + " is configured");
 }
 
 using Handler = Result<void> (*)(Api&, JsonVariantConst, JsonVariant);
@@ -569,8 +780,25 @@ constexpr Method kMethods[] = {
     {"thermocouple.set", "channel, celsius, cold_junction_c?",
      "Simulated hot junction; the cold junction is the DUT's.", nullptr},
     {"thermocouple.ramp", "channel, to_c, duration_ms", "Linear ramp; stays at to_c.", nullptr},
+    {"adc.read", "channel, ms?", "Mean, extremes and RMS of the next 1 to 100 ms (default 20).",
+     AdcRead},
+    {"adc.capture", "channel, count, every_ms?", "Record samples; event.done, then adc.fetch.",
+     nullptr},
+    {"adc.fetch", "channel, offset?, count?", "Up to 250 recorded samples.", AdcFetch},
+    {"edge.start", "channel, duration_ms?", "Count and time the edges of an input.", nullptr},
+    {"edge.stop", "channel", "Stop; the result stays.", nullptr},
+    {"edge.read", "channel, offset?, count?",
+     "Counts, frequency, duty, widths; with count also up to 64 of the first 128 edges.",
+     EdgeRead},
+    {"measure.latency",
+     "stimulus: {method, params} or {channel, edge, pick?: first|last}, "
+     "response: {channel, edge | quiet_ms | above_v | below_v}, timeout_ms",
+     "Time from the stimulus to the response; event.measure, then measure.result.",
+     MeasureLatency},
+    {"measure.result", "", "Of the last measurement.", MeasureResult},
+    {"measure.abort", "", "Stop the running measurement.", MeasureAbort},
     {"sequence.run", "steps: [{at_ms, method, params}], repeat?, period_ms?",
-     "Timed output commands, run on the board.", SequenceRun},
+     "Timed commands, run on the board.", SequenceRun},
     {"sequence.status", "", "Whether a sequence is running.", SequenceStatus},
     {"sequence.abort", "", "Stop the sequence; outputs stay as they are.", SequenceAbort},
     {"profile.load", "name, lock?, channels?, interlocks?",
@@ -614,6 +842,7 @@ std::string Serialize(const JsonDocument& doc) {
     return R"({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"out of memory"}})";
   }
   std::string text;
+  text.reserve(measureJson(doc) + 1);  // the newline
   serializeJson(doc, text);
   return text;
 }
@@ -656,7 +885,7 @@ std::string HandleOne(Api& api, JsonVariantConst request) {
   }
   if (notification) return {};
   return ErrorResponse(id, kMethodNotFound,
-                       std::string("no method '") + method + "'; see rpc.methods",
+                       "no method " + Quote(method) + "; see rpc.methods",
                        "method_not_found");
 }
 
@@ -724,6 +953,10 @@ std::string Api::NextNotification() {
       doc["method"] = "event.done";
       doc["params"]["channel"] = engine_.config().channels[event->channel].id;
       break;
+    case Event::Type::kMeasured:
+      doc["method"] = "event.measure";
+      WriteMeasurement(engine_.measurement(), doc["params"].to<JsonObject>());
+      break;
     case Event::Type::kSequenceDone:
       doc["method"] = "event.sequence";
       doc["params"]["ok"] = true;
@@ -742,6 +975,8 @@ bool LineBuffer::Feed(char c) {
   if (c == '\n') return true;
   if (c == '\r') return false;
   if (overflow_) return false;
+  // All at once: growing would need twice the memory.
+  if (line_.capacity() < kMaxLine) line_.reserve(kMaxLine);
   if (line_.size() >= kMaxLine) {
     overflow_ = true;
     line_.clear();

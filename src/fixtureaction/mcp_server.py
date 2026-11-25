@@ -24,7 +24,7 @@ from .client import FixtureClient, FixtureError, FixtureLostError
 
 INSTRUCTIONS = """\
 Controls a test fixture that drives the inputs of a real device under test (DUT).
-Directions are the fixture's: every channel is an output that feeds the DUT.
+Kinds adc and input observe the DUT; all others are outputs that feed it.
 
 - Call list_channels first. Use channel ids (AOUT1) or aliases. Aliases and
   descriptions say what a channel is wired to; do not guess the wiring.
@@ -40,6 +40,11 @@ Directions are the fixture's: every channel is an output that feeds the DUT.
 - An error "hardware" means an external DAC does not answer: its output is unknown.
 - Separate tool calls are not time-critical. If timing matters, use
   run_sequence (1 ms resolution, on the board) or the pulse and frequency tools.
+- To time the DUT's reaction use measure_latency, never two tool calls. A relay's
+  latency counts from its coil, so it includes the relay; to exclude it, use an edge
+  on an input as the stimulus. Times are accurate to about 1 %, analog ones to 1 ms.
+- An input result with "flooded" is void: the signal was too fast to count.
+- A measurement that times out is a result too: report it as no response.
 - A digital result has "level" (requested) and "pin" (measured). If they differ
   while driving low or high, something else is fighting the pin: release it.
 """
@@ -65,6 +70,9 @@ class SequenceStep(BaseModel):
         "freq.stop",
         "thermocouple.set",
         "thermocouple.ramp",
+        "adc.capture",
+        "edge.start",
+        "edge.stop",
     ]
     params: dict[str, Any] = Field(
         description="As for the matching tool: digital.set {channel, level}; digital.pulse "
@@ -72,8 +80,34 @@ class SequenceStep(BaseModel):
         "analog.set {channel, volts}; analog.wave {channel, shape, hz, min_v, max_v}; "
         "freq.start {channel, hz, duty?, pulses?}; freq.sweep {channel, from_hz, to_hz, "
         "duration_ms, duty?}; freq.quadrature {channel, hz, reverse?}; freq.stop {channel}; thermocouple.set "
-        "{channel, celsius, cold_junction_c?}; thermocouple.ramp {channel, to_c, duration_ms}"
+        "{channel, celsius, cold_junction_c?}; thermocouple.ramp {channel, to_c, duration_ms}; "
+        "adc.capture {channel, count, every_ms?}; edge.start {channel, duration_ms?}; "
+        "edge.stop {channel}"
     )
+
+
+class Stimulus(BaseModel):
+    method: str | None = Field(None, description="A step method such as digital.set, run now")
+    params: dict[str, Any] | None = Field(None, description="Of the method")
+    channel: str | None = Field(None, description="Instead of a method: an input channel")
+    edge: Literal["rising", "falling", "any"] | None = None
+    pick: Literal["first", "last"] | None = Field(
+        None, description="first edge (default), or the last one before the response"
+    )
+
+
+class Response(BaseModel):
+    """A channel and exactly one condition."""
+
+    channel: str
+    edge: Literal["rising", "falling", "any"] | None = Field(None, description="input channel")
+    quiet_ms: int | None = Field(
+        None,
+        description="input channel: stopped toggling, no edge for this long. Counts from its last "
+        "edge. Choose several periods of the signal",
+    )
+    above_v: float | None = Field(None, description="adc channel")
+    below_v: float | None = Field(None, description="adc channel")
 
 
 class Session:
@@ -122,6 +156,13 @@ class Session:
         try:
             return self.client().call(method, **params)
         # ValueError: JSON has no NaN or infinity.
+        except (FixtureError, ValueError) as e:
+            raise ToolError(str(e)) from e
+
+    def run(self, use: Any) -> Any:
+        """For more than one call; `use` gets the client."""
+        try:
+            return use(self.client())
         except (FixtureError, ValueError) as e:
             raise ToolError(str(e)) from e
 
@@ -208,7 +249,7 @@ def build_server(
 
     @mcp.tool(annotations=READ)
     def read_digital(channel: Channel) -> dict[str, Any]:
-        """The level measured on a digital channel's pin."""
+        """The level measured on the pin of a digital or input channel."""
         return session.call("digital.read", channel=channel)
 
     @mcp.tool(annotations=ACT)
@@ -289,6 +330,76 @@ def build_server(
             "thermocouple.ramp", channel=channel, to_c=to_c, duration_ms=duration_ms
         )
 
+    @mcp.tool(annotations=READ)
+    def read_adc(channel: Channel, ms: Annotated[int, Field(ge=1, le=100)] = 20) -> dict[str, Any]:
+        """Measures a voltage of the DUT over the next ms: mean, extremes, RMS."""
+        return session.call("adc.read", channel=channel, ms=ms)
+
+    @mcp.tool(annotations=READ)
+    def record_adc(
+        channel: Channel,
+        count: Annotated[int, Field(ge=1, le=2000)],
+        every_ms: Annotated[int, Field(ge=1)] = 1,
+    ) -> dict[str, Any]:
+        """Records a voltage over time, up to 20 s, and returns the samples.
+
+        To record what a stimulus does, put adc.capture into run_sequence before it, then
+        call fetch_adc.
+        """
+        if count * every_ms > 20_000:
+            raise ToolError("longer than 20 s: start adc.capture in a sequence, then fetch_adc")
+        return {
+            "every_ms": every_ms,
+            "volts": session.run(lambda c: c.capture_adc(channel, count, every_ms)),
+        }
+
+    @mcp.tool(annotations=READ)
+    def fetch_adc(channel: Channel) -> dict[str, Any]:
+        """The samples of an adc.capture that a sequence started, once it is complete."""
+        return {"volts": session.run(lambda c: c.fetch_adc(channel))}
+
+    @mcp.tool(annotations=READ)
+    def start_edges(channel: Channel, duration_ms: int | None = None) -> dict[str, Any]:
+        """Starts counting and timing the edges of an input, for duration_ms or until stopped."""
+        return session.call("edge.start", channel=channel, duration_ms=duration_ms)
+
+    @mcp.tool(annotations=READ)
+    def stop_edges(channel: Channel) -> dict[str, Any]:
+        """Stops counting. The result stays for read_edges."""
+        return session.call("edge.stop", channel=channel)
+
+    @mcp.tool(annotations=READ)
+    def read_edges(
+        channel: Channel,
+        offset: int = 0,
+        count: Annotated[int, Field(ge=0, le=64)] = 0,
+    ) -> dict[str, Any]:
+        """Edge counts, frequency, duty and pulse widths since start_edges.
+
+        With count also that many of the first 128 edges, timed from the start.
+        """
+        return session.call("edge.read", channel=channel, offset=offset, count=count)
+
+    @mcp.tool(annotations=ACT)
+    def measure_latency(
+        stimulus: Stimulus,
+        response: Response,
+        timeout_ms: Annotated[int, Field(ge=1, le=60_000)],
+    ) -> dict[str, Any]:
+        """Times how long the DUT takes from a stimulus to its response, in microseconds.
+
+        Waits for the result. status is done, timeout (with the reason) or aborted. With a
+        quiet_ms response, the stimulus is applied only after the signal was seen toggling.
+        above_v and below_v are refused if the voltage is there already.
+        """
+        return session.run(
+            lambda c: c.measure_latency(
+                stimulus.model_dump(exclude_none=True),
+                response.model_dump(exclude_none=True),
+                timeout_ms,
+            )
+        )
+
     @mcp.tool(annotations=ACT)
     def run_sequence(
         steps: Annotated[list[SequenceStep], Field(min_length=1, max_length=32)],
@@ -322,7 +433,7 @@ def build_server(
     def wait_for_events(
         timeout_s: Annotated[float, Field(ge=0, le=60)] = 0,
     ) -> dict[str, Any]:
-        """Events since the last call (done, sequence, safe). Waits for one if there is none."""
+        """Events since the last call (done, sequence, measure, safe). Waits for one if there is none."""
         return {"events": session.events(timeout_s)}
 
     if allow_config:

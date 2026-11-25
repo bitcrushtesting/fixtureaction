@@ -85,7 +85,7 @@ def test_sweep_and_quadrature(board):
 
 def test_many_requests(board):
     for _ in range(1000):
-        assert len(board.call("system.state")["channels"]) == 24
+        assert len(board.call("system.state")["channels"]) == 29
 
 
 def test_long_lines_both_ways(board):
@@ -177,3 +177,196 @@ def test_save_and_erase_config(board):
     }
     assert board.call("config.load", config=big, save=True)["saved"]
     assert board.call("config.erase")["erased"]
+
+
+# Monitors see the fixture's own outputs, so these need no wires.
+LOOP = {
+    "name": "loop",
+    "channels": [
+        {"id": "D", "type": "digital", "pin": "PC0"},
+        {"id": "D_IN", "type": "input", "monitor": "D"},
+        {"id": "F", "type": "freq", "pin": "PB9"},
+        {"id": "F_IN", "type": "input", "monitor": "F"},
+        {"id": "Q", "type": "freq", "pin": "PA6", "pin_b": "PA7"},
+        {"id": "Q_IN", "type": "input", "monitor": "Q"},
+        {"id": "A", "type": "analog", "pin": "PA4"},
+        {"id": "A_IN", "type": "adc", "monitor": "A"},
+        {"id": "B", "type": "analog", "pin": "PA5"},
+        {"id": "B_IN", "type": "adc", "monitor": "B"},
+        {"id": "X_IN", "type": "adc", "pin": "PB10"},
+        {"id": "R", "type": "relay", "pin": "PB1"},
+        {"id": "R_IN", "type": "input", "monitor": "R"},
+    ],
+}
+
+
+@pytest.fixture
+def loop(board):
+    board.call("config.load", config=LOOP)
+    time.sleep(0.05)
+    return board
+
+
+def latency(board, stimulus, response, timeout_ms=2000):
+    return board.measure_latency(stimulus, response, timeout_ms)
+
+
+def test_adc_follows_dac(loop):
+    for channel in ("A", "B"):
+        for volts in (0.2, 0.5, 1.0, 1.65, 2.5, 3.0):
+            actual = loop.call("analog.set", channel=channel, volts=volts)["volts"]
+            time.sleep(0.005)
+            r = loop.call("adc.read", channel=f"{channel}_IN")
+            # The output is relative to vdd, configured as 3.3 V; the Nucleo has 3.23 V.
+            assert r["volts"] == pytest.approx(actual, rel=0.04, abs=0.01), r
+            assert r["ac_rms_v"] < 0.005
+
+
+def test_adc_sees_a_waveform(loop):
+    loop.call("analog.wave", channel="A", shape="sine", hz=50, min_v=0.65, max_v=2.65)
+    time.sleep(0.05)
+    r = loop.call("adc.read", channel="A_IN", ms=100)
+    assert r["samples"] == 100
+    assert r["ac_rms_v"] == pytest.approx(2**-0.5, rel=0.05)
+    assert r["volts"] == pytest.approx(1.65, rel=0.05)
+
+
+def test_adc_capture(loop):
+    loop.call("adc.capture", channel="A_IN", count=200)
+    loop.call(
+        "sequence.run",
+        steps=[{"at_ms": 100, "method": "analog.set", "params": {"channel": "A", "volts": 2}}],
+    )
+    assert len(events(loop, 2, 2)) == 2
+    volts = loop.call("adc.fetch", channel="A_IN")["volts"]
+    assert len(volts) == 200
+    step = next(i for i, v in enumerate(volts) if v > 1)
+    assert 100 <= step <= 130  # plus the time between the two requests
+    assert max(volts[: step - 1]) < 0.1
+    assert min(volts[step + 2 :]) > 1.9
+
+
+@pytest.mark.parametrize("channel", ["F", "Q"])
+@pytest.mark.parametrize("hz", [5, 50, 1000, 20000])
+def test_measured_frequency(loop, channel, hz):
+    loop.call("freq.start", channel=channel, hz=hz, duty=0.25)
+    time.sleep(0.1)
+    loop.call("edge.start", channel=f"{channel}_IN", duration_ms=1000)
+    assert len(events(loop, 3)) == 1
+    r = loop.call("edge.read", channel=f"{channel}_IN")
+    assert "flooded" not in r
+    assert r["hz"] == pytest.approx(hz, rel=1e-3)
+    assert r["duty"] == pytest.approx(0.25, abs=0.0002 + hz * 5e-6)
+
+
+def test_counted_trains_are_seen_exactly(loop):
+    for pulses in (1, 2, 1000, 20000):
+        loop.call("edge.start", channel="F_IN")
+        loop.call("freq.start", channel="F", hz=10000, pulses=pulses)
+        events(loop, 5)
+        loop.call("edge.stop", channel="F_IN")
+        r = loop.call("edge.read", channel="F_IN")
+        assert (r["rising"], r["falling"]) == (pulses, pulses)
+
+
+def test_flood_does_not_stop_the_board(loop):
+    loop.call("edge.start", channel="F_IN")
+    loop.call("freq.start", channel="F", hz=1_000_000)
+    time.sleep(0.2)
+    r = loop.call("edge.read", channel="F_IN")
+    assert r["flooded"] and not r["capturing"]
+    for _ in range(50):
+        loop.call("system.state")
+
+
+def test_own_latency_is_microseconds(loop):
+    worst = 0
+    for i in range(200):
+        level = "high" if i % 2 == 0 else "low"
+        r = latency(
+            loop,
+            {"method": "digital.set", "params": {"channel": "D", "level": level}},
+            {"channel": "D_IN", "edge": "any"},
+        )
+        assert r["status"] == "done", r
+        worst = max(worst, r["latency_us"])
+    print("worst", worst, "us")
+    assert worst < 50
+    r = latency(
+        loop,
+        {"method": "relay.set", "params": {"channel": "R", "closed": True}},
+        {"channel": "R_IN", "edge": "rising"},
+    )
+    assert r["latency_us"] < 100
+
+
+def test_latency_of_a_known_delay(loop):
+    """A pulse of 100 ms, measured edge to edge on its own channel."""
+    loop.call(
+        "measure.latency",
+        stimulus={"channel": "D_IN", "edge": "rising"},
+        response={"channel": "D_IN", "edge": "falling"},
+        timeout_ms=2000,
+    )
+    loop.call("digital.set", channel="D", level="low")
+    loop.call("digital.pulse", channel="D", level="high", width_ms=100)
+    time.sleep(0.2)
+    r = loop.call("measure.result")
+    assert r["latency_us"] == pytest.approx(100_000, abs=2000), r
+
+
+def test_latency_analog_response(loop):
+    r = latency(
+        loop,
+        {"method": "analog.set", "params": {"channel": "A", "volts": 2}},
+        {"channel": "A_IN", "above_v": 1},
+    )
+    assert r["latency_us"] <= 2000, r
+
+
+def test_latency_until_quiet(loop):
+    loop.call("freq.start", channel="F", hz=20)
+    r = latency(
+        loop,
+        {"method": "freq.stop", "params": {"channel": "F"}},
+        {"channel": "F_IN", "quiet_ms": 200},
+    )
+    assert r["status"] == "done"
+    assert r["latency_us"] <= 100
+
+
+def test_memory_holds_out(board):
+    """Everything that takes memory at once. A board out of memory resets."""
+    adc = ["PA0", "PA1", "PA4", "PA5", "PA6", "PA7", "PB0", "PB1"]
+    inputs = [f"PC{i}" for i in range(9)] + [f"PB{i}" for i in (10, 11, 12, 13, 14, 15)]
+    channels = [
+        {"id": "F", "type": "freq", "pin": "PB9"},
+        {"id": "F_IN", "type": "input", "monitor": "F"},
+        *({"id": p, "type": "input", "pin": p, "pull": "down"} for p in inputs),
+        *({"id": p, "type": "adc", "pin": p} for p in adc),
+        *({"id": f"D{i}", "type": "digital", "pin": f"PD{i}"} for i in range(7)),
+    ]
+    for c in channels:
+        c["description"] = "x" * 110
+    config = {"name": "mem", "channels": channels}
+    board.call("config.load", config=config)
+    start = board.call("system.ping")["uptime_ms"]
+    for p in [*inputs, "F_IN"]:
+        board.call("edge.start", channel=p)
+    board.call("freq.start", channel="F", hz=1000)
+    for p in adc:
+        board.call("adc.capture", channel=p, count=250)
+    step = {"method": "edge.start", "params": {"channel": "PC0", "duration_ms": 86_400_000}}
+    steps = [{"at_ms": i, **step} for i in range(32)]
+    board.call("sequence.run", steps=steps, repeat=1000, period_ms=100)
+    for _ in range(3):
+        for method in ("config.get", "system.state", "system.channels", "rpc.methods"):
+            board.call(method)
+        for p in adc:
+            board.call("adc.fetch", channel=p)
+        with pytest.raises(RpcError, match="no channel"):
+            board.call("digital.set", channel="x" * 8000, level="low")
+    board.call("config.load", config=config)
+    aliases = {c["id"]: {"alias": "a" * 20 + c["id"], "description": "y" * 120} for c in channels}
+    board.call("profile.load", name="p", channels=dict(list(aliases.items())[:30]))
+    assert board.call("system.ping")["uptime_ms"] > start

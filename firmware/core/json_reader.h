@@ -10,6 +10,13 @@
 
 namespace fixa {
 
+// What a request said, short enough to be repeated in an error message.
+inline std::string Quote(std::string_view text) {
+  constexpr size_t kMax = 40;
+  std::string s = "'" + std::string(text.substr(0, kMax));
+  return s + (text.size() > kMax ? "...'" : "'");
+}
+
 // Reads parameters and remembers the first problem. Unknown parameters are an
 // error: a misspelled optional one must not be silently ignored.
 class Reader {
@@ -22,7 +29,7 @@ class Reader {
     for (JsonPairConst kv : json.as<JsonObjectConst>()) {
       bool known = false;
       for (const char* a : allowed) known = known || kv.key() == a;
-      if (!known) Problem(std::string("unknown parameter '") + kv.key().c_str() + "'");
+      if (!known) Problem("unknown parameter " + Quote(kv.key().c_str()));
     }
   }
 

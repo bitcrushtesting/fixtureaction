@@ -47,6 +47,11 @@ class Fixture : public testing::Test {
     return Raw(R"({"jsonrpc":"2.0","id":1,"method":")" + method + R"(","params":)" + params +
                "}");
   }
+  JsonDocument Get(const std::string& method, const std::string& params = "{}") {
+    JsonDocument result;
+    result.set(Call(method, params)["result"]);
+    return result;
+  }
   std::string Kind(const std::string& method, const std::string& params = "{}") {
     return Call(method, params)["error"]["data"]["kind"] | "ok";
   }
@@ -642,8 +647,8 @@ TEST_F(Fixture, JsonRpcEnvelope) {
 }
 
 TEST_F(Fixture, Introspection) {
-  EXPECT_EQ(Call("system.channels")["result"]["channels"].size(), 24u);
-  EXPECT_EQ(Call("system.state")["result"]["channels"].size(), 24u);
+  EXPECT_EQ(Call("system.channels")["result"]["channels"].size(), 29u);
+  EXPECT_EQ(Call("system.state")["result"]["channels"].size(), 29u);
   EXPECT_GT(Call("rpc.methods")["result"]["methods"].size(), 20u);
   EXPECT_STREQ(Call("system.identify")["result"]["serial"], "TEST");
 }
@@ -658,6 +663,243 @@ TEST(Lines, OverlongLinesAreDropped) {
   EXPECT_FALSE(b.Feed('\r'));
   EXPECT_TRUE(b.Feed('\n'));
   EXPECT_EQ(b.line(), "a");
+}
+
+// Wired: PC0 (DOUT1) to PC8 (IN1), PA4 (AOUT1) to PA1 (AIN1).
+TEST_F(Fixture, EdgeCapture) {
+  EXPECT_EQ(Kind("edge.read", R"({"channel":"DOUT1"})"), "invalid_params");
+  EXPECT_EQ(Kind("edge.start", R"({"channel":"AIN1"})"), "invalid_params");
+  Call("edge.start", R"({"channel":"IN1"})");
+  Call("digital.set", R"({"channel":"DOUT1","level":"low"})");
+  Call("digital.pulse", R"({"channel":"DOUT1","level":"high","width_ms":5,"count":4,"period_ms":20})");
+  Advance(100);
+  auto r = Get("edge.read", R"({"channel":"IN1","count":3,"offset":1})");
+  EXPECT_EQ(r["rising"], 4);
+  EXPECT_EQ(r["falling"], 4);
+  EXPECT_NEAR(r["hz"], 50, 1e-9);
+  EXPECT_NEAR(r["duty"], 0.25, 1e-9);
+  EXPECT_EQ(r["min_high_us"], 5000);
+  EXPECT_EQ(r["max_low_us"], 15000);
+  EXPECT_EQ(r["edges"].size(), 3u);
+  EXPECT_EQ(r["edges"][0]["us"], 5000);
+  EXPECT_STREQ(r["edges"][0]["to"], "low");
+  Call("edge.stop", R"({"channel":"IN1"})");
+  EXPECT_EQ(hal.edges_on, 0u);
+  EXPECT_EQ(Call("edge.read", R"({"channel":"IN1"})")["result"]["rising"], 4);
+}
+
+TEST_F(Fixture, EdgeCaptureEndsByItself) {
+  Call("digital.set", R"({"channel":"DOUT1","level":"low"})");
+  Call("edge.start", R"({"channel":"IN1","duration_ms":30})");
+  Call("digital.pulse", R"({"channel":"DOUT1","level":"high","width_ms":5,"count":4,"period_ms":20})");
+  Advance(100);
+  EXPECT_EQ(Call("edge.read", R"({"channel":"IN1"})")["result"]["rising"], 2);
+  EXPECT_NE(Events().find(R"("event.done","params":{"channel":"IN1")"), std::string::npos);
+  EXPECT_EQ(hal.edges_on, 0u);
+}
+
+TEST_F(Fixture, EdgeTimesSurviveTheWrap) {
+  // 5 ms before 2^32 us, coming there in steps as the main loop would.
+  while (hal.now_ms < 4'294'962) {
+    hal.now_ms = std::min<uint32_t>(hal.now_ms + 60'000, 4'294'962);
+    engine.Tick();
+  }
+  Call("edge.start", R"({"channel":"IN1"})");
+  hal.SetInput(40, true);
+  Advance(20);
+  hal.SetInput(40, false);
+  Advance(1);
+  EXPECT_EQ(Call("edge.read", R"({"channel":"IN1"})")["result"]["max_high_us"], 20000);
+}
+
+TEST_F(Fixture, FloodIsReported) {
+  Call("edge.start", R"({"channel":"IN1"})");
+  hal.flooded = 1 << 8;
+  Advance(1);
+  auto r = Get("edge.read", R"({"channel":"IN1"})");
+  EXPECT_EQ(r["flooded"], true);
+  EXPECT_EQ(r["capturing"], false);
+  EXPECT_EQ(hal.edges_on, 0u);
+  Call("measure.latency", R"({"stimulus":{"channel":"IN1","edge":"any"},
+                              "response":{"channel":"IN2","edge":"any"},"timeout_ms":100})");
+  hal.flooded = 1 << 9;
+  Advance(1);
+  EXPECT_STREQ(Call("measure.result")["result"]["status"], "aborted");
+}
+
+TEST_F(Fixture, AdcRead) {
+  Call("analog.set", R"({"channel":"AOUT1","volts":1.5})");
+  auto r = Get("adc.read", R"({"channel":"AIN1","ms":50})");
+  EXPECT_NEAR(r["volts"], 1.5, 0.001);
+  EXPECT_NEAR(r["ac_rms_v"], 0, 0.001);
+  EXPECT_EQ(r["samples"], 50);
+  EXPECT_EQ(Kind("adc.read", R"({"channel":"AIN1","ms":101})"), "invalid_params");
+  EXPECT_EQ(Kind("adc.read", R"({"channel":"AOUT1"})"), "invalid_params");
+  // A square wave: 1 V +- 0.5 V.
+  hal.idle = [this] {
+    ++hal.now_ms;
+    hal.analog[0] = static_cast<uint16_t>((hal.now_ms / 10 % 2 ? 1.5 : 0.5) / 3.3 * 4095);
+  };
+  r = Get("adc.read", R"({"channel":"AIN1","ms":40})");
+  EXPECT_NEAR(r["volts"], 1.0, 0.002);
+  EXPECT_NEAR(r["ac_rms_v"], 0.5, 0.002);
+  EXPECT_NEAR(r["rms_v"], std::sqrt(1.25), 0.002);
+  EXPECT_NEAR(r["max_v"], 1.5, 0.002);
+  // Time that passes while waiting still counts for the lease and pulses.
+  Call("digital.pulse", R"({"channel":"DOUT1","level":"high","width_ms":5})");
+  Call("adc.read", R"({"channel":"AIN1","ms":40})");
+  EXPECT_NE(Events().find("event.done"), std::string::npos);
+}
+
+TEST_F(Fixture, AdcCapture) {
+  Call("adc.capture", R"({"channel":"AIN1","count":20,"every_ms":2})");
+  Call("sequence.run", R"({"steps":[{"at_ms":20,"method":"analog.set",
+        "params":{"channel":"AOUT1","volts":2}}]})");
+  Advance(30);
+  EXPECT_EQ(Call("adc.fetch", R"({"channel":"AIN1"})")["result"]["captured"], 15);
+  Advance(20);
+  EXPECT_NE(Events().find(R"("event.done","params":{"channel":"AIN1")"), std::string::npos);
+  auto r = Get("adc.fetch", R"({"channel":"AIN1","offset":5,"count":10})");
+  ASSERT_EQ(r["volts"].size(), 10u);
+  EXPECT_NEAR(r["volts"][3], 0, 0.001);
+  EXPECT_NEAR(r["volts"][6], 2, 0.001);
+  EXPECT_EQ(Kind("adc.capture", R"({"channel":"AIN1","count":2001})"), "limit");
+  EXPECT_EQ(Kind("adc.capture", R"({"channel":"AIN1","count":2000})"), "ok");
+  EXPECT_EQ(Kind("adc.capture", R"({"channel":"AIN1","count":0})"), "invalid_params");
+  EXPECT_EQ(Kind("adc.fetch", R"({"channel":"AIN1","count":251})"), "invalid_params");
+}
+
+TEST_F(Fixture, LatencyOfAnAction) {
+  const char* edge = R"({"stimulus":{"method":"digital.set","params":{"channel":"DOUT1","level":"high"}},
+                         "response":{"channel":"IN2","edge":"rising"},"timeout_ms":100})";
+  EXPECT_STREQ(Call("measure.latency", edge)["result"]["status"], "running");
+  EXPECT_EQ(Kind("measure.latency", edge), "failed_precondition");
+  Advance(3);
+  hal.us = 250;
+  hal.SetInput(41, true);
+  hal.us = 0;
+  Advance(1);
+  auto r = Get("measure.result");
+  EXPECT_STREQ(r["status"], "done");
+  EXPECT_EQ(r["latency_us"], 3250);
+  EXPECT_NE(Events().find("event.measure"), std::string::npos);
+  EXPECT_EQ(hal.edges_on, 0u);
+  // No response.
+  Call("digital.set", R"({"channel":"DOUT1","level":"low"})");
+  Call("measure.latency", edge);
+  Advance(101);
+  r = Get("measure.result");
+  EXPECT_STREQ(r["status"], "timeout");
+  EXPECT_STREQ(r["detail"], "no response");
+  // Going safe is not a response of the DUT.
+  Call("measure.latency", edge);
+  Call("system.safe");
+  EXPECT_STREQ(Call("measure.result")["result"]["status"], "aborted");
+}
+
+TEST_F(Fixture, LatencyOfAnAnalogResponse) {
+  const char* below = R"({"stimulus":{"method":"relay.set","params":{"channel":"RLY1","closed":true}},
+                          "response":{"channel":"AIN1","below_v":1},"timeout_ms":1000})";
+  EXPECT_EQ(Kind("measure.latency", below), "failed_precondition");
+  EXPECT_FALSE(engine.state(8).closed);
+  hal.analog[0] = 3000;
+  Advance(2);
+  EXPECT_EQ(Kind("measure.latency", below), "ok");
+  Advance(40);
+  hal.analog[0] = 100;
+  Advance(2);
+  auto r = Get("measure.result");
+  EXPECT_NEAR(r["latency_us"], 41000, 1000);
+  EXPECT_EQ(r["resolution_us"], 1000);
+}
+
+TEST_F(Fixture, LatencyUntilASignalStops) {
+  // As a charge pump: toggling means alive.
+  const char* quiet = R"({"stimulus":{"method":"relay.set","params":{"channel":"RLY1","closed":true}},
+                          "response":{"channel":"IN2","quiet_ms":50},"timeout_ms":500})";
+  auto toggle = [this](int ms) {
+    for (int i = 0; i < ms; i += 10) {
+      hal.SetInput(41, !hal.input[41]);
+      Advance(10);
+    }
+  };
+  Call("measure.latency", quiet);
+  EXPECT_FALSE(engine.state(8).closed) << "must see the signal alive first";
+  toggle(100);
+  EXPECT_TRUE(engine.state(8).closed);
+  Advance(100);
+  auto r = Get("measure.result");
+  EXPECT_STREQ(r["status"], "done");
+  EXPECT_NEAR(r["latency_us"], 90000, 1000);
+  // Never alive: the relay is not touched.
+  Call("relay.set", R"({"channel":"RLY1","closed":false})");
+  Call("measure.latency", quiet);
+  Advance(501);
+  EXPECT_STREQ(Call("measure.result")["result"]["status"], "timeout");
+  EXPECT_FALSE(engine.state(8).closed);
+}
+
+TEST_F(Fixture, LatencyBetweenEdges) {
+  // From the last edge of one signal to an edge of another.
+  Call("measure.latency", R"({"stimulus":{"channel":"IN1","edge":"any","pick":"last"},
+                              "response":{"channel":"IN2","edge":"falling"},"timeout_ms":500})");
+  hal.SetInput(41, true);  // not falling
+  for (int i = 0; i < 5; ++i) {
+    hal.SetInput(40, !hal.input[40]);
+    Advance(10);
+  }
+  Advance(20);
+  hal.SetInput(41, false);
+  Advance(1);
+  EXPECT_EQ(Call("measure.result")["result"]["latency_us"], 30000);
+  // The width of a pulse, on one channel.
+  Call("measure.latency", R"({"stimulus":{"channel":"IN1","edge":"rising"},
+                              "response":{"channel":"IN1","edge":"falling"},"timeout_ms":500})");
+  hal.SetInput(40, false);
+  Advance(5);
+  hal.SetInput(40, true);
+  Advance(7);
+  hal.SetInput(40, false);
+  Advance(1);
+  EXPECT_EQ(Call("measure.result")["result"]["latency_us"], 7000);
+}
+
+TEST_F(Fixture, LatencyIsChecked) {
+  auto kind = [this](std::string s, std::string r, int ms = 100) {
+    return Kind("measure.latency", R"({"stimulus":)" + s + R"(,"response":)" + r +
+                                       R"(,"timeout_ms":)" + std::to_string(ms) + "}");
+  };
+  const std::string in = R"({"channel":"IN1","edge":"any"})";
+  EXPECT_EQ(kind(in, in, 0), "invalid_params");
+  EXPECT_EQ(kind(in, R"({"channel":"IN1"})"), "invalid_params");
+  EXPECT_EQ(kind(in, R"({"channel":"IN1","edge":"any","above_v":1})"), "invalid_params");
+  EXPECT_EQ(kind(in, R"({"channel":"AIN1","edge":"any"})"), "invalid_params");
+  EXPECT_EQ(kind(in, R"({"channel":"IN1","above_v":1})"), "invalid_params");
+  EXPECT_EQ(kind(in, R"({"channel":"IN1","quiet_ms":100})"), "invalid_params");
+  EXPECT_EQ(kind(R"({"channel":"DOUT1","edge":"any"})", in), "invalid_params");
+  EXPECT_EQ(kind(R"({"method":"system.safe"})", in), "invalid_params");
+  EXPECT_EQ(kind(R"({"method":"analog.set","params":{"channel":"AOUT1","volts":9}})", in), "limit");
+  EXPECT_EQ(kind(R"({"method":"relay.set","params":{"channel":"RLY1","closed":true},"edge":"any"})", in),
+            "invalid_params");
+}
+
+TEST(Config, Inputs) {
+  auto error = [](const std::string& channels) {
+    auto c = ParseConfig(R"({"name":"x","channels":[)" + channels + "]}");
+    return c ? std::string("ok") : c.error().message;
+  };
+  const std::string out = R"({"id":"D","type":"digital","pin":"PC3"},)";
+  EXPECT_EQ(error(out + R"({"id":"I","type":"input","monitor":"D"})"), "ok");
+  EXPECT_NE(error(out + R"({"id":"I","type":"input","monitor":"D","pull":"up"})"), "ok");
+  EXPECT_NE(error(out + R"({"id":"I","type":"input","monitor":"X"})"), "ok");
+  EXPECT_NE(error(out + R"({"id":"I","type":"adc","monitor":"D"})"), "ok");
+  EXPECT_NE(error(out + R"({"id":"I","type":"input","pin":"PC3"})"), "ok");
+  // The same interrupt line.
+  EXPECT_NE(error(R"({"id":"A","type":"input","pin":"PC3"},{"id":"B","type":"input","pin":"PB3"})"), "ok");
+  EXPECT_NE(error(R"({"id":"A","type":"adc","pin":"PC0"})"), "ok");
+  EXPECT_EQ(error(R"({"id":"O","type":"analog","pin":"PA4"},{"id":"A","type":"adc","monitor":"O"})"), "ok");
+  EXPECT_NE(error(R"({"id":"O","type":"analog","pin":"PA8"},{"id":"A","type":"adc","monitor":"O"})"), "ok");
+  EXPECT_NE(error(R"({"id":"A","type":"adc","pin":"PA1","gain":0})"), "ok");
 }
 
 }  // namespace

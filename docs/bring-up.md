@@ -4,6 +4,10 @@ Done on a NUCLEO-G0B1RE on 2026-11-25, over the ST-LINK: `tests/test_hardware.py
 levels (idle, duty 0 and 1, stopped, after a train), quadrature order in both directions, DAC output
 codes, a saved configuration over a reset, and the watchdog during a provoked hang.
 
+By its own ADC and edge capture (`monitor` channels): DAC voltages, sine RMS, frequencies from 5 Hz to
+20 kHz, duty, counted trains, latency (its own: 6 µs at worst), a flood of edges. Every ADC pin, driven
+over SWD one by one: the right channel, 3.295 V and 6 mV.
+
 Still to do, without a DUT connected:
 
 1. **Native USB**: enumerates, `fixtureaction ports` lists it, `state` 1000 times without an error.

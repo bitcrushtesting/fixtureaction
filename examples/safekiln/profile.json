@@ -1,0 +1,32 @@
+{
+  "name": "safekiln",
+  "lock": true,
+  "channels": {
+    "ct": {
+      "description": "Simulated heater current: sine about 1.65 V, 50 Hz. 0 V (safe) is not zero current for the DUT",
+      "min": 0,
+      "max": 3.1
+    },
+    "tc1": {
+      "description": "Chamber thermocouple 1, type K",
+      "max": 1300
+    },
+    "tc2": {
+      "description": "Chamber thermocouple 2, type K; more than 50 C from tc1 is a disagreement",
+      "max": 1300
+    },
+    "heat_en": {
+      "description": "Heat enable: alive only while it toggles (about 5 Hz). Use quiet_ms 350 or more"
+    },
+    "heat_en_dc": {
+      "description": "Gate of the coil transistor, charge pump output, decays with 155 ms"
+    },
+    "coil_permit": {
+      "description": "Supervisor permits heat while high"
+    },
+    "enc": {
+      "description": "Rotary knob",
+      "max": 50
+    }
+  }
+}

@@ -119,3 +119,36 @@ def test_configuration(sim):
             assert "reserved" in await use(c, "configure", config=bench)
 
     asyncio.run(run())
+
+
+def test_measuring(sim):
+    async def run():
+        async with Client(build_server(sim.port)) as c:
+            await use(c, "set_analog", channel="AOUT1", volts=1)
+            assert abs((await use(c, "read_adc", channel="AIN1"))["volts"] - 1) < 0.001
+            assert len((await use(c, "record_adc", channel="AIN1", count=50))["volts"]) == 50
+            assert len((await use(c, "fetch_adc", channel="AIN1"))["volts"]) == 50
+            await use(c, "set_digital", channel="DOUT1", level="low")
+            await use(c, "start_edges", channel="IN1")
+            r = await use(
+                c,
+                "measure_latency",
+                stimulus={"method": "digital.set", "params": {"channel": "DOUT1", "level": "high"}},
+                response={"channel": "IN1", "edge": "rising"},
+                timeout_ms=500,
+            )
+            assert r["status"] == "done"
+            await use(c, "stop_edges", channel="IN1")
+            r = await use(c, "read_edges", channel="IN1", count=10)
+            assert r["rising"] == 1
+            assert r["edges"][0]["to"] == "high"
+            r = await use(
+                c,
+                "measure_latency",
+                stimulus={"channel": "IN1", "edge": "any"},
+                response={"channel": "AIN1", "above_v": 0.5},
+                timeout_ms=100,
+            )
+            assert "already there" in r
+
+    asyncio.run(run())

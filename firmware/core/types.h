@@ -14,9 +14,11 @@
 
 namespace fixa {
 
-enum class Kind : uint8_t { kDigital, kRelay, kAnalog, kFreq, kThermocouple };
+enum class Kind : uint8_t { kDigital, kRelay, kAnalog, kFreq, kThermocouple, kAdc, kInput };
 enum class DeviceType : uint8_t { kMcp4725, kMcp4822, kMcp4922 };
 enum class Level : uint8_t { kLow, kHigh, kHighZ };
+enum class Pull : uint8_t { kNone, kUp, kDown };
+enum class EdgeKind : uint8_t { kRising, kFalling, kAny };
 enum class Shape : uint8_t { kSine, kTriangle, kSquare, kSaw };
 
 // A pin is port * 16 + number: PA0 is 0, PB0 is 16.
@@ -51,7 +53,8 @@ struct DeviceDef {
   bool gain2 = false;
 };
 
-// One output of the fixture. `min` and `max` are volts, hertz or degrees Celsius.
+// One output or input of the fixture. `min` and `max` are volts, hertz or degrees
+// Celsius.
 struct ChannelDef {
   std::string id;
   std::string description;
@@ -72,6 +75,14 @@ struct ChannelDef {
   double offset_mv = 0;
   double cold_junction_c = 25;
   double safe_c = 25;
+  // adc: volts at the DUT = gain * volts at the pin + offset_v
+  double offset_v = 0;
+  uint8_t adc_input = 0;  // of the chip
+  uint8_t adc_slot = 0;   // in a scan
+  // input
+  Pull pull = Pull::kNone;
+  // adc, input: looks at the pin of another channel, which configures it
+  bool monitor = false;
 };
 
 struct Config {
@@ -99,6 +110,19 @@ inline constexpr double kMinWaveHz = 0.1;
 inline constexpr double kMaxPulseHz = 20000;
 inline constexpr double kMaxQuadratureHz = 100000;
 inline constexpr double kMinQuadratureHz = 0.1;
+
+// All ADC channels are sampled together at this rate.
+inline constexpr uint32_t kScanUs = 1000;
+inline constexpr double kAdcFullCode = 65520;  // 16 times 12 bits
+inline constexpr int kMaxAdc = 16;
+inline constexpr uint32_t kMaxReadMs = 100;
+inline constexpr size_t kMaxCaptureSamples = 2000;  // of all channels together
+inline constexpr size_t kMaxFetch = 250;
+inline constexpr size_t kMaxEdgeLog = 128;  // per channel
+inline constexpr size_t kMaxEdgeFetch = 64;
+// Of all inputs together; a faster signal would starve everything else.
+inline constexpr uint32_t kMaxEdgesPerMs = 100;
+inline constexpr uint32_t kMaxMeasureMs = 600'000;
 
 enum class ErrorKind : uint8_t {
   kInvalidParams,
@@ -142,8 +166,29 @@ struct FreqQuadrature { uint8_t ch; double hz; bool reverse; };
 struct FreqStop { uint8_t ch; };
 struct SetThermocouple { uint8_t ch; double celsius; std::optional<double> cold_junction_c; };
 struct RampThermocouple { uint8_t ch; double to_c; uint32_t duration_ms; };
+struct StartCapture { uint8_t ch; uint32_t count; uint32_t every_ms; };
+struct StartEdges { uint8_t ch; uint32_t duration_ms; };
+struct StopEdges { uint8_t ch; };
 using Action = std::variant<SetDigital, PulseDigital, SetRelay, SetAnalog, Wave, FreqStart,
                             FreqSweep, FreqQuadrature, FreqStop, SetThermocouple,
-                            RampThermocouple>;
+                            RampThermocouple, StartCapture, StartEdges, StopEdges>;
+
+// What starts the clock of a latency measurement: an action of the fixture, or
+// an edge the DUT makes.
+struct Stimulus {
+  std::optional<Action> action;
+  uint8_t ch = 0;
+  EdgeKind edge = EdgeKind::kAny;
+  bool last = false;  // the last one before the response, not the first
+};
+// What stops it.
+struct Response {
+  enum class Type : uint8_t { kEdge, kQuiet, kAbove, kBelow };
+  uint8_t ch = 0;
+  Type type = Type::kEdge;
+  EdgeKind edge = EdgeKind::kAny;
+  uint32_t quiet_ms = 0;  // no edge for this long; counts from the last edge
+  double volts = 0;
+};
 
 }  // namespace fixa

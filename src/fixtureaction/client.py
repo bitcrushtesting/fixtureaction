@@ -170,6 +170,38 @@ class FixtureClient:
                     return events
             time.sleep(0.005)
 
+    def measure_latency(
+        self, stimulus: dict[str, Any], response: dict[str, Any], timeout_ms: int
+    ) -> dict[str, Any]:
+        """Runs measure.latency and waits for its result."""
+        self.call("measure.latency", stimulus=stimulus, response=response, timeout_ms=timeout_ms)
+        deadline = time.monotonic() + timeout_ms / 1000 + self.timeout_s
+        while time.monotonic() < deadline:
+            result = self.call("measure.result")
+            if result["status"] != "running":
+                return result
+            time.sleep(0.02)
+        raise FixtureError("the measurement did not end")
+
+    def capture_adc(self, channel: str, count: int, every_ms: int = 1) -> list[float]:
+        """Records `count` samples from now on and returns them in volts."""
+        self.call("adc.capture", channel=channel, count=count, every_ms=every_ms)
+        return self.fetch_adc(channel, wait_s=count * every_ms / 1000 + self.timeout_s)
+
+    def fetch_adc(self, channel: str, wait_s: float = 0) -> list[float]:
+        """The samples of a capture, also one started by a sequence."""
+        deadline = time.monotonic() + wait_s
+        volts: list[float] = []
+        while True:
+            r = self.call("adc.fetch", channel=channel, offset=len(volts))
+            volts += r["volts"]
+            if len(volts) >= r["count"]:
+                return volts
+            if not r["volts"]:
+                if time.monotonic() >= deadline:
+                    raise FixtureError(f"{channel} has {len(volts)} of {r['count']} samples")
+                time.sleep(0.02)
+
     def hold_lease(self, ms: int = 5000) -> None:
         """Has the board go safe when this process dies, and pings it until then."""
         self.call("system.lease", ms=ms)

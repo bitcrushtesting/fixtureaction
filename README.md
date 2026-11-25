@@ -1,7 +1,8 @@
 # fixtureaction
 
 Stimulates the interfaces of a device under test (DUT): digital and analog inputs, relays,
-frequencies, encoders. An STM32G0B1 drives the outputs and serves **JSON-RPC 2.0 over USB serial**.
+frequencies, encoders, thermocouples. Measures how it reacts: voltages, edges, latency. An STM32G0B1
+does both and serves **JSON-RPC 2.0 over USB serial**.
 An **MCP server** gives them to AI agents as tools.
 
 ```
@@ -13,11 +14,11 @@ shell    ──────► fixtureaction ──────┘
 ## Status
 
 Runs on a NUCLEO-G0B1RE over its ST-LINK port. Tested there by reading pins and registers back:
-GPIO, pulses, frequencies' levels and counts, quadrature order, DAC waveform codes, storage, lease,
-watchdog. **Not tested yet**: the native USB port, I2C and SPI with real devices, and anything that
+GPIO, pulses, frequencies, quadrature order, DAC voltages with its own ADC, edge capture, latency,
+storage, lease, watchdog. **Not tested yet**: the native USB port, I2C and SPI with real devices, and anything that
 needs an oscilloscope or a meter. See [docs/bring-up.md](docs/bring-up.md) before connecting a DUT.
 
-## Outputs
+## Channels
 
 Set by a [configuration](docs/configuration.md), through the API or at build time:
 
@@ -28,6 +29,8 @@ Set by a [configuration](docs/configuration.md), through the API or at build tim
 | `analog` | on-chip DAC (waveforms 0.1 Hz–5 kHz) or PWM, MCP4725 (I2C), MCP4822/4922 (SPI) |
 | `thermocouple` | types B E J K N R S T in °C, with cold junction; ramps |
 | `freq` | 0.1 Hz–1 MHz, duty, exact pulse counts, sweeps, quadrature |
+| `adc` | voltage: mean, extremes, RMS, recordings; 1 kHz |
+| `input` | level, edge counts, frequency, duty, pulse widths, up to 20 kHz |
 
 The built-in configuration of the Nucleo:
 
@@ -39,9 +42,11 @@ The built-in configuration of the Nucleo:
 | `AOUT3`, `AOUT4` | PA8, PA9 (15.6 kHz PWM, **needs an RC filter**) |
 | `FREQ1`, `FREQ3`, `FREQ4` | PA0, PB8, PB9 |
 | `FREQ2` | PA6, quadrature B on PA7 |
+| `AIN1` | PA1 |
+| `IN1`–`IN4` | PC8–PC11 (pull-down) |
 
 All pins are bare 3.3 V logic. Protection, relay drivers (with pull-downs) and scaling for other
-voltages belong on a front end. Frequencies are as accurate as the internal oscillator, about 1 %.
+voltages belong on a front end. Frequencies and times are as accurate as the internal oscillator, about 1 %.
 
 There are two ports, with the same protocol:
 
@@ -87,8 +92,29 @@ pass the path it prints as `--port`.
 
 Tools: `list_channels`, `get_state`, `all_safe`, `set_digital`, `pulse_digital`, `read_digital`,
 `set_relay`, `set_analog`, `start_waveform`, `start_frequency`, `sweep_frequency`,
-`start_quadrature`, `stop_frequency`, `set_thermocouple`, `ramp_thermocouple`, `run_sequence`, `get_sequence_status`, `abort_sequence`,
-`wait_for_events`. With `--allow-config` also `get_configuration`, `scan_bus` and `configure`.
+`start_quadrature`, `stop_frequency`, `set_thermocouple`, `ramp_thermocouple`, `read_adc`,
+`record_adc`, `fetch_adc`, `start_edges`, `stop_edges`, `read_edges`, `measure_latency`,
+`run_sequence`, `get_sequence_status`, `abort_sequence`, `wait_for_events`. With `--allow-config` also `get_configuration`, `scan_bus` and `configure`.
+
+## Measuring
+
+```python
+f.call("adc.read", channel="AIN1")  # volts, min_v, max_v, rms_v, ac_rms_v
+f.capture_adc("AIN1", count=500, every_ms=2)  # one second
+f.call("edge.start", channel="IN1", duration_ms=1000)
+f.call("edge.read", channel="IN1")  # rising, falling, hz, duty, widths
+
+# How long after the relay opens does the DUT's output fall?
+f.measure_latency(
+    {"method": "relay.set", "params": {"channel": "RLY1", "closed": False}},
+    {"channel": "IN1", "edge": "falling"},
+    timeout_ms=2000,
+)  # {"status": "done", "latency_us": ..., "resolution_us": 1}
+```
+
+A response can also be a voltage threshold, or a signal that stops toggling. See
+[docs/protocol.md](docs/protocol.md#latency). A worked example, the first DUT:
+[docs/safekiln.md](docs/safekiln.md).
 
 ## Profiles
 

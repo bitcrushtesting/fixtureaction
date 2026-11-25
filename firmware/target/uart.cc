@@ -26,7 +26,7 @@ struct Ring {
   }
 };
 
-Ring<8192> rx;
+Ring<2048> rx;
 Ring<1024> tx;
 
 }  // namespace

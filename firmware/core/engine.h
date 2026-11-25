@@ -75,13 +75,63 @@ struct ChannelState {
   uint32_t duration_ms = 0;
 };
 
+// What was seen on an input. Times in microseconds of Engine::now_us.
+struct EdgeCapture {
+  struct Entry {
+    uint32_t us : 31;  // since start, up to 35 minutes
+    uint32_t high : 1;
+  };
+  bool running = false;
+  bool flooded = false;
+  int64_t start = 0;
+  int64_t end = 0;       // planned, 0: none
+  uint32_t rising = 0;
+  uint32_t falling = 0;
+  int64_t first_rise = 0;
+  int64_t last_rise = 0;
+  int64_t last_edge = 0;
+  int64_t high_sum = 0;     // between first_rise and last_rise
+  int64_t high_pending = 0;  // since last_rise
+  std::optional<int64_t> min_high, max_high, min_low, max_low;
+  std::vector<Entry> log;
+};
+
+struct AdcCapture {
+  std::vector<uint16_t> codes;
+  uint32_t count = 0;
+  uint32_t every = 1;
+  uint32_t in_group = 0;
+  uint32_t group_sum = 0;
+  int64_t start = 0;
+  bool done() const { return codes.size() >= count; }
+};
+
+struct AdcStats {
+  uint32_t samples = 0;
+  double mean = 0, min = 0, max = 0, rms = 0, ac_rms = 0;
+};
+
+struct Measurement {
+  enum class Status : uint8_t { kNone, kArming, kRunning, kDone, kTimeout, kAborted };
+  Status status = Status::kNone;
+  Stimulus stimulus;
+  Response response;
+  std::optional<int64_t> stimulus_us;
+  std::optional<int64_t> last_edge_us;  // of the response channel
+  int64_t started = 0;
+  int64_t timeout = 0;
+  int64_t latency_us = 0;
+  std::string detail;
+  bool active() const { return status == Status::kArming || status == Status::kRunning; }
+};
+
 struct Step {
   uint32_t at_ms;
   Action action;
 };
 
 struct Event {
-  enum class Type : uint8_t { kSafe, kChannelDone, kSequenceDone, kSequenceFailed, kFault };
+  enum class Type : uint8_t { kSafe, kChannelDone, kSequenceDone, kSequenceFailed, kFault, kMeasured };
   Type type;
   int channel = -1;
   std::string detail;
@@ -106,6 +156,18 @@ class Engine {
   Result<void> Check(const Action& action) const;
   Result<void> Apply(const Action& action);
   bool ReadDigital(int ch) { return hal_.DigitalRead(config_.channels[ch]); }
+
+  // Waits for the samples of the next `ms`.
+  Result<AdcStats> ReadAdc(int ch, uint32_t ms);
+  const AdcCapture& capture(int ch) const { return captures_[ch]; }
+  const EdgeCapture& edges(int ch) const { return edges_[ch]; }
+  double AdcVolts(int ch, double code) const;
+  // Microseconds since boot, does not wrap.
+  int64_t now_us() const { return now_us_; }
+
+  Result<void> Measure(Stimulus stimulus, Response response, uint32_t timeout_ms);
+  void AbortMeasurement(const std::string& why);
+  const Measurement& measurement() const { return measurement_; }
 
   // Runs everything that is due. Call at least once per millisecond.
   void Tick();
@@ -148,6 +210,20 @@ class Engine {
   double SafeVolts(int ch) const;
   Result<void> CheckInterlock(int ch) const;
   Result<void> StartFreq(int ch, double hz, double duty, uint32_t pulses, bool sweep_update);
+  int64_t Extend(uint32_t us) const;
+  void TickInputs();
+  void OnEdge(const Edge& edge);
+  void OnScan(std::span<const uint16_t> codes, int64_t us);
+  void FinishEdges(int ch);
+  // Turns the interrupt of an input on if anybody needs it.
+  void ArmEdge(int ch);
+  bool MeasurementUses(int ch) const;
+  Result<void> CheckNotThere(const Response& r) const;
+  bool ResponseSeen(double volts) const;
+  void Stimulate();
+  void EndMeasurement(Measurement::Status status, std::string detail);
+  void Respond(int64_t us);
+  void TickMeasurement();
   void TickDigital(int ch);
   void TickFreq(int ch);
   void TickSequence();
@@ -164,6 +240,9 @@ class Engine {
   Result<void> Do(const FreqStop& a);
   Result<void> Do(const SetThermocouple& a);
   Result<void> Do(const RampThermocouple& a);
+  Result<void> Do(const StartCapture& a);
+  Result<void> Do(const StartEdges& a);
+  Result<void> Do(const StopEdges& a);
 
   Hal& hal_;
   Config config_;
@@ -181,6 +260,23 @@ class Engine {
   uint32_t round_period_ = 0;
   uint32_t round_start_ = 0;
   std::vector<Event> events_;
+  int64_t now_us_ = 0;
+  int64_t action_us_ = 0;  // when the last action reached the hardware
+  std::array<EdgeCapture, kMaxChannels> edges_;
+  std::array<AdcCapture, kMaxChannels> captures_;
+  std::array<int8_t, 16> line_channel_{};
+  std::array<uint16_t, kMaxAdc> latest_{};
+  std::optional<int64_t> latest_us_;
+  int adc_count_ = 0;
+  // ReadAdc in progress
+  int reading_ = -1;
+  int64_t read_from_ = 0;
+  uint32_t read_samples_ = 0;
+  uint64_t read_sum_ = 0;
+  uint64_t read_squares_ = 0;
+  uint16_t read_min_ = 0;
+  uint16_t read_max_ = 0;
+  Measurement measurement_;
 };
 
 }  // namespace fixa

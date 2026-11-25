@@ -155,3 +155,34 @@ def test_thermocouple_profile(fixture):
     assert fixture.call("thermocouple.set", channel="kiln", celsius=400)["celsius"] == 400
     with pytest.raises(RpcError, match="limit"):
         fixture.call("thermocouple.set", channel="kiln", celsius=600)
+
+
+# The simulator has PC0 (DOUT1) wired to PC8 (IN1) and PA4 (AOUT1) to PA1 (AIN1).
+def test_measure_latency(fixture):
+    fixture.call("digital.set", channel="DOUT1", level="low")
+    stimulus = {"method": "digital.set", "params": {"channel": "DOUT1", "level": "high"}}
+    r = fixture.measure_latency(stimulus, {"channel": "IN1", "edge": "rising"}, 500)
+    assert r["status"] == "done"
+    assert r["latency_us"] < 5000
+    r = fixture.measure_latency(stimulus, {"channel": "IN2", "edge": "rising"}, 100)
+    assert r == {"status": "timeout", "detail": "no response"}
+
+
+def test_capture_adc(fixture):
+    fixture.call("analog.set", channel="AOUT1", volts=1.5)
+    volts = fixture.capture_adc("AIN1", 300)
+    assert len(volts) == 300
+    assert volts[-1] == pytest.approx(1.5, abs=0.001)
+    assert fixture.fetch_adc("AIN1") == volts
+    fixture.call("adc.capture", channel="AIN1", count=2000, every_ms=1000)
+    with pytest.raises(FixtureError, match="of 2000"):
+        fixture.fetch_adc("AIN1")
+
+
+SAFEKILN = Path(__file__).parent.parent / "examples/safekiln"
+
+
+def test_safekiln_configuration_and_profile(fixture):
+    config = json.loads((SAFEKILN / "config.json").read_text())
+    assert fixture.call("config.load", config=config)["channels"] == len(config["channels"])
+    fixture.call("profile.load", **json.loads((SAFEKILN / "profile.json").read_text()))

@@ -1,6 +1,7 @@
 #include "config.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 
 #include "json_reader.h"
@@ -36,6 +37,15 @@ constexpr FreqPin kFreqPins[] = {{P('A', 0), kNoPin, 0xFFFFFFFE},
                                  {P('A', 6), P('A', 7), 65535},
                                  {P('B', 8), kNoPin, 65535},
                                  {P('B', 9), kNoPin, 65535}};
+
+struct AdcPin {
+  Pin pin;
+  uint8_t input;
+};
+constexpr AdcPin kAdcPins[] = {
+    {P('A', 0), 0},  {P('A', 1), 1},  {P('A', 4), 4},   {P('A', 5), 5},   {P('A', 6), 6},
+    {P('A', 7), 7},  {P('B', 0), 8},  {P('B', 1), 9},   {P('B', 2), 10},  {P('B', 10), 11},
+    {P('B', 11), 15}, {P('B', 12), 16}, {P('C', 4), 17}, {P('C', 5), 18}};
 
 struct BusPins {
   const char* id;
@@ -83,7 +93,7 @@ class Parser {
       if (auto ok = (this->*parse)(item); !ok) {
         const char* id = item["id"].as<const char*>();
         return Fail(ok.error().kind,
-                    std::string(key) + " '" + (id ? id : "?") + "': " + ok.error().message);
+                    std::string(key) + " " + Quote(id ? id : "?") + ": " + ok.error().message);
       }
     }
     return {};
@@ -114,7 +124,7 @@ class Parser {
       if (text.size() == 4 && text[2] == '0') n = -1;
     }
     if (n < 0 || n > 15 || !IsGpio(P(text[1], n))) {
-      r.Problem("pin '" + text + "' does not exist or is reserved");
+      r.Problem("pin " + Quote(text) + " does not exist or is reserved");
       return kNoPin;
     }
     const Pin pin = P(text[1], n);
@@ -233,9 +243,9 @@ class Parser {
     Reader type_only(json["type"].isUnbound() ? JsonVariantConst() : json,
                      {"id", "type", "description", "pin", "pin_b", "drive", "active", "device",
                       "output", "min", "max", "couple", "gain", "offset_mv", "cold_junction_c",
-                      "safe_c"});
+                      "safe_c", "offset_v", "pull", "monitor"});
     const auto kind = static_cast<Kind>(
-        type_only.Choice("type", {"digital", "relay", "analog", "freq", "thermocouple"}));
+        type_only.Choice("type", {"digital", "relay", "analog", "freq", "thermocouple", "adc", "input"}));
     if (auto ok = type_only.status(); !ok) return ok;
     switch (kind) {
       case Kind::kDigital: {
@@ -312,8 +322,71 @@ class Parser {
           r.Problem("'safe_c' cannot be reached by the output");
         return Add(r, std::move(c));
       }
+      case Kind::kAdc: {
+        Reader r(json, {"id", "type", "description", "pin", "monitor", "gain", "offset_v"});
+        ChannelDef c = Common(r, kind);
+        InputPin(r, c);
+        const auto it = std::ranges::find(kAdcPins, c.pin, &AdcPin::pin);
+        if (it == std::end(kAdcPins)) {
+          r.Problem("not an ADC pin; see config.capabilities");
+        } else {
+          c.adc_input = it->input;
+        }
+        for (const ChannelDef& o : config_.channels) {
+          if (o.kind != Kind::kAdc) continue;
+          ++c.adc_slot;
+          if (o.pin == c.pin) r.Problem("another channel monitors this pin");
+        }
+        c.gain = r.Number("gain", 1);
+        c.offset_v = r.Number("offset_v", 0);
+        if (!(std::abs(c.gain) >= 1e-3 && std::abs(c.gain) <= 1000))
+          r.Problem("'gain' must be 0.001 to 1000, or negative");
+        if (!(std::abs(c.offset_v) <= 1000)) r.Problem("'offset_v' out of range");
+        c.min = std::min(c.offset_v, c.gain * vdd_ + c.offset_v);
+        c.max = std::max(c.offset_v, c.gain * vdd_ + c.offset_v);
+        return Add(r, std::move(c));
+      }
+      case Kind::kInput: {
+        Reader r(json, {"id", "type", "description", "pin", "monitor", "pull"});
+        ChannelDef c = Common(r, kind);
+        InputPin(r, c);
+        c.pull = static_cast<Pull>(r.Choice("pull", {"none", "up", "down"}, 0));
+        if (c.monitor && c.pull != Pull::kNone) r.Problem("a monitor has no 'pull'");
+        for (const ChannelDef& o : config_.channels)
+          if (o.kind == Kind::kInput && o.pin % 16 == c.pin % 16)
+            r.Problem("the chip cannot capture " + PinName(o.pin) + " (" + o.id + ") and " +
+                      PinName(c.pin) + ": same pin number");
+        return Add(r, std::move(c));
+      }
     }
     return {};
+  }
+
+  // `pin`, or `monitor`: the id of a channel defined before.
+  void InputPin(Reader& r, ChannelDef& c) {
+    if (r.has("pin") == r.has("monitor")) {
+      r.Problem("needs either 'pin' or 'monitor'");
+      return;
+    }
+    if (r.has("pin")) {
+      c.pin = ClaimPin(r, "pin");
+      return;
+    }
+    c.monitor = true;
+    const int other = FindId(config_.channels, r.Text("monitor"));
+    if (other < 0) {
+      r.Problem("'monitor' names no channel before this one");
+      return;
+    }
+    const ChannelDef& o = config_.channels[other];
+    c.pin = o.pin;
+    const bool analog_pin = (o.kind == Kind::kAnalog || o.kind == Kind::kThermocouple) &&
+                            o.out.device < 0 && o.out.output <= 1;
+    const bool logic_pin =
+        o.kind == Kind::kDigital || o.kind == Kind::kRelay || o.kind == Kind::kFreq;
+    if (!(c.kind == Kind::kAdc ? analog_pin : logic_pin))
+      r.Problem(c.kind == Kind::kAdc ? "an adc monitors outputs on PA4 and PA5"
+                                     : "an input monitors digital, relay and freq channels");
   }
 
   ChannelDef Common(Reader& r, Kind kind) {
@@ -376,6 +449,8 @@ void WriteCapabilities(JsonVariant out) {
     o["pin"] = PinName(p.pin);
     if (p.pin_b != kNoPin) o["pin_b"] = PinName(p.pin_b);
   }
+  for (const AdcPin& p : kAdcPins) out["adc"].add(PinName(p.pin));
+  out["input"] = "any digital pin; each pin number 0-15 once";
   JsonArray buses = out["buses"].to<JsonArray>();
   for (const BusPins& b : kBusPins) {
     JsonObject o = buses.add<JsonObject>();
